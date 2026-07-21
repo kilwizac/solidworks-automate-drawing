@@ -305,13 +305,10 @@ Private Function SetupSheet(swDraw As SldWorks.DrawingDoc, _
 
     SnapToPreferredScale rawScale, scaleNum, scaleDen
 
-    ' FirstAngle:=False -> third-angle projection.
-    If Not swSheet.SetProperties2(paperSize, templateIn, scaleNum, scaleDen, _
-                                  False, sheetW, sheetH, False) Then
-        ' Older signature fallback; keeps the same data.
-        swSheet.SetProperties paperSize, templateIn, scaleNum, scaleDen, _
-                              False, sheetW, sheetH
-    End If
+    ' FirstAngle:=False -> third-angle projection. (Sub in the VBA type
+    ' library - call as a statement, no return value to check.)
+    swSheet.SetProperties2 paperSize, templateIn, scaleNum, scaleDen, _
+                           False, sheetW, sheetH, False
 
     SetupSheet = True
 End Function
