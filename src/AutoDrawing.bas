@@ -533,19 +533,44 @@ Private Function InsertDims(swDraw As SldWorks.DrawingDoc, _
     Dim total As Long, i As Long
     Dim vAnns As Variant
     For i = LBound(order) To UBound(order)
+        ' Activate FIRST, then select: activating a view clears the
+        ' selection, and with AllViews:=False an empty selection means
+        ' nothing gets inserted at all.
+        swDraw.ActivateView vViews(order(i)).Name
         If SelectViewAt(swDrawModel, vViews(order(i))) Then
-            swDraw.ActivateView vViews(order(i)).Name
             vAnns = swDraw.InsertModelAnnotations3( _
                 swImportModelItemsFromEntireModel, _
                 swInsertDimensionsMarkedForDrawing, _
                 False, True, False, False)   ' AllViews:=False, eliminate duplicate dims
-            If Not IsEmpty(vAnns) Then
-                If IsArray(vAnns) Then total = total + (UBound(vAnns) - LBound(vAnns) + 1)
-            End If
+            total = total + AnnCount(vAnns)
         End If
     Next i
+
+    ' Fallback: if the per-view passes yielded nothing, try one
+    ' whole-sheet insertion (SolidWorks picks the view per dimension).
+    If total = 0 Then
+        swDrawModel.ClearSelection2 True
+        vAnns = swDraw.InsertModelAnnotations3( _
+            swImportModelItemsFromEntireModel, _
+            swInsertDimensionsMarkedForDrawing, _
+            True, True, False, False)        ' AllViews:=True
+        total = total + AnnCount(vAnns)
+    End If
+
+    ' Leave view-edit mode ("Editing Drawing ViewN") behind.
+    Dim swSheet As SldWorks.Sheet
+    Set swSheet = swDraw.GetCurrentSheet
+    swDraw.ActivateSheet swSheet.GetName
+
     swDrawModel.ClearSelection2 True
     InsertDims = total
+End Function
+
+Private Function AnnCount(vAnns As Variant) As Long
+    AnnCount = 0
+    If Not IsEmpty(vAnns) Then
+        If IsArray(vAnns) Then AnnCount = UBound(vAnns) - LBound(vAnns) + 1
+    End If
 End Function
 
 ' ---------------------------------------------------------------------
