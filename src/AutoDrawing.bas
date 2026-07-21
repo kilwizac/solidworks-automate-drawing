@@ -141,8 +141,10 @@ Public Sub Main()
     ComputeViewCenters pW, pH, pD, pDiag, sc, sheetW, sheetH, pts
 
     Dim vViews(3) As SldWorks.View
-    If Not PlaceViews(swDraw, swDrawModel, partPath, pts, vViews) Then
-        MsgBox "Failed to place one or more drawing views.", vbExclamation, "AutoDrawing"
+    Dim failedView As String
+    If Not PlaceViews(swDraw, swDrawModel, partPath, pts, vViews, failedView) Then
+        MsgBox "Failed to place the " & failedView & " drawing view.", _
+               vbExclamation, "AutoDrawing"
         Exit Sub
     End If
     SetIsoDisplay vViews(VI_ISO), sc
@@ -384,43 +386,68 @@ Private Sub ComputeViewCenters(pW As Double, pH As Double, pD As Double, pDiag A
 End Sub
 
 ' ---------------------------------------------------------------------
-' Front + Iso as named model views; Top + Right as projected children
-' of Front (third-angle projection direction comes from the sheet, and
-' they stay aligned with Front if moved later).
+' Front + Iso as named model views; Top + Right preferably as projected
+' children of Front (they stay aligned with Front if moved later). If
+' projection fails - CreateUnfoldedViewAt3 is finicky about selection -
+' fall back to independent named *Top / *Right views, which have the
+' correct third-angle orientation, just no parent alignment.
 ' ---------------------------------------------------------------------
 Private Function PlaceViews(swDraw As SldWorks.DrawingDoc, _
                             swDrawModel As SldWorks.ModelDoc2, _
                             partPath As String, pts() As Double, _
-                            ByRef vViews() As SldWorks.View) As Boolean
+                            ByRef vViews() As SldWorks.View, _
+                            ByRef failedView As String) As Boolean
     PlaceViews = False
 
     Set vViews(VI_FRONT) = swDraw.CreateDrawViewFromModelView3( _
         partPath, "*Front", pts(VI_FRONT, 0), pts(VI_FRONT, 1), 0#)
-    If vViews(VI_FRONT) Is Nothing Then Exit Function
+    If vViews(VI_FRONT) Is Nothing Then failedView = "Front": Exit Function
 
-    ' Projected views require the parent selected immediately beforehand.
-    If Not SelectView(swDrawModel, vViews(VI_FRONT).Name) Then Exit Function
-    Set vViews(VI_TOP) = swDraw.CreateUnfoldedViewAt3( _
-        pts(VI_TOP, 0), pts(VI_TOP, 1), 0#, False)
-    If vViews(VI_TOP) Is Nothing Then Exit Function
+    Set vViews(VI_TOP) = ProjectOrNamed(swDraw, swDrawModel, vViews(VI_FRONT), _
+        partPath, "*Top", pts(VI_TOP, 0), pts(VI_TOP, 1))
+    If vViews(VI_TOP) Is Nothing Then failedView = "Top": Exit Function
 
-    If Not SelectView(swDrawModel, vViews(VI_FRONT).Name) Then Exit Function
-    Set vViews(VI_RIGHT) = swDraw.CreateUnfoldedViewAt3( _
-        pts(VI_RIGHT, 0), pts(VI_RIGHT, 1), 0#, False)
-    If vViews(VI_RIGHT) Is Nothing Then Exit Function
+    Set vViews(VI_RIGHT) = ProjectOrNamed(swDraw, swDrawModel, vViews(VI_FRONT), _
+        partPath, "*Right", pts(VI_RIGHT, 0), pts(VI_RIGHT, 1))
+    If vViews(VI_RIGHT) Is Nothing Then failedView = "Right": Exit Function
 
     Set vViews(VI_ISO) = swDraw.CreateDrawViewFromModelView3( _
         partPath, "*Isometric", pts(VI_ISO, 0), pts(VI_ISO, 1), 0#)
-    If vViews(VI_ISO) Is Nothing Then Exit Function
+    If vViews(VI_ISO) Is Nothing Then failedView = "Isometric": Exit Function
 
     swDrawModel.ClearSelection2 True
     PlaceViews = True
 End Function
 
-Private Function SelectView(swDrawModel As SldWorks.ModelDoc2, viewName As String) As Boolean
+' Projected child view of parentView at (x, y); falls back to an
+' independent named model view if the projection fails.
+Private Function ProjectOrNamed(swDraw As SldWorks.DrawingDoc, _
+                                swDrawModel As SldWorks.ModelDoc2, _
+                                parentView As SldWorks.View, _
+                                partPath As String, namedView As String, _
+                                x As Double, y As Double) As SldWorks.View
+    Dim v As SldWorks.View
+
+    If SelectViewAt(swDrawModel, parentView) Then
+        Set v = swDraw.CreateUnfoldedViewAt3(x, y, 0#, False)
+    End If
+
+    If v Is Nothing Then
+        Set v = swDraw.CreateDrawViewFromModelView3(partPath, namedView, x, y, 0#)
+    End If
+    Set ProjectOrNamed = v
+End Function
+
+' Select a drawing view by name at its real center coordinates -
+' selecting at (0,0,0) is unreliable for DRAWINGVIEW on some installs.
+Private Function SelectViewAt(swDrawModel As SldWorks.ModelDoc2, _
+                              swView As SldWorks.View) As Boolean
+    Dim vPos As Variant
+    vPos = swView.Position
     swDrawModel.ClearSelection2 True
-    SelectView = swDrawModel.Extension.SelectByID2( _
-        viewName, "DRAWINGVIEW", 0#, 0#, 0#, False, 0, Nothing, 0)
+    SelectViewAt = swDrawModel.Extension.SelectByID2( _
+        swView.Name, "DRAWINGVIEW", CDbl(vPos(0)), CDbl(vPos(1)), 0#, _
+        False, 0, Nothing, 0)
 End Function
 
 ' ---------------------------------------------------------------------
@@ -506,7 +533,7 @@ Private Function InsertDims(swDraw As SldWorks.DrawingDoc, _
     Dim total As Long, i As Long
     Dim vAnns As Variant
     For i = LBound(order) To UBound(order)
-        If SelectView(swDrawModel, vViews(order(i)).Name) Then
+        If SelectViewAt(swDrawModel, vViews(order(i))) Then
             swDraw.ActivateView vViews(order(i)).Name
             vAnns = swDraw.InsertModelAnnotations3( _
                 swImportModelItemsFromEntireModel, _
