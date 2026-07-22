@@ -12,12 +12,12 @@ Built for **SolidWorks 2025**. Parts only (`.SLDPRT`), not assemblies.
 
 | Step | Result |
 | --- | --- |
-| **Views** | Front, Top, Right, and Isometric on your drawing template (third-angle) |
+| **Views** | Front, Top, Right, and Isometric on your drawing template (third-angle), spaced apart on a clean grid so views and dimensions never overlap |
 | **Orientation** | Picks the largest face of the part as the main view (so plates and blocks look right) |
-| **Scale** | Chooses a standard scale that fits the sheet, then tightens it if dimensions overflow |
+| **Scale** | Chooses a standard scale that fits the sheet, shrinks it if dimensions overflow, and grows it to fill the sheet when there's room |
 | **Dimensions** | Pulls model dimensions when they exist; otherwise creates drawing dimensions automatically |
 | **Cleanup** | Removes tiny/duplicate dims, caps clutter, and auto-arranges what’s left |
-| **Title block** | Copies common part properties (part number, description, material, etc.) onto the drawing |
+| **Title block** | If your template has no border/title block, the matching standard sheet format is loaded automatically; common part properties (part number, description, material, etc.) are copied onto the drawing |
 | **Save** | Writes `YourPart.SLDDRW` beside the part (asks before overwriting) |
 
 This is meant to get you to **~90% done**. Expect a quick pass to tidy dimensions and check the title block — not a fully hands-off release drawing every time.
@@ -74,7 +74,10 @@ Options live as constants at the top of `src/AutoDrawing.bas`. Edit that file, r
 | `MAX_DIMS_PER_VIEW` | Max dims kept on each view (`0` = no limit) | `12` |
 | `ARRANGE_DIMS` | Auto-arrange dimension layout | On |
 | `FIT_AFTER_DIMS` | Shrink scale if dims run off the sheet | On |
+| `GROW_SCALE_TO_FIT` | Grow scale to fill the sheet when there's room to spare | On |
+| `SPACE_OUT_VIEWS` | Re-space views from their real outlines (dims included) so they never overlap | On |
 | `TEMPLATE_OVERRIDE` | Full path to a `.drwdot` (blank = system default) | blank |
+| `SHEET_FORMAT_OVERRIDE` | Full path to a `.slddrt` border/title block (blank = auto-find one matching the sheet size) | blank |
 | `OVERWRITE_MODE` | `0` ask · `1` overwrite · `2` don’t save if file exists | `0` |
 | `PROP_MAP` | Which part custom properties to copy | Part number, description, rev, material, … |
 | `MARGIN_*` / `GAP_IN` | Sheet margins and space between views (inches) | `0.5` / `2.0` bottom / `1.0` gap |

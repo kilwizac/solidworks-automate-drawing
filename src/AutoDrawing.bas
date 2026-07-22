@@ -5,12 +5,14 @@ Option Explicit
 '  AutoDrawing - SolidWorks 2025 drawing automation (parts only)
 '
 '  Run with a saved part (.SLDPRT) active. Creates a drawing from the
-'  default drawing template: primary orthographic + projected Top/Right
-'  + Isometric, auto-scaled to a standard scale and centered, dimensions
-'  inserted (model dims when available, else drawing autodimension),
-'  filtered and auto-arranged, then refit/recentered if dims overflow
-'  the sheet. Part custom properties copied; saved as <PartName>.SLDDRW
-'  beside the part.
+'  default drawing template, applying a sheet format (border + title
+'  block) by default when the template has none: primary orthographic +
+'  projected Top/Right + Isometric, auto-scaled to a standard scale,
+'  spaced out on a 2x2 grid from the views' real outlines, and centered;
+'  dimensions inserted (model dims when available, else drawing
+'  autodimension), filtered and auto-arranged, then re-spaced and the
+'  scale shrunk or grown until the sheet is well filled. Part custom
+'  properties copied; saved as <PartName>.SLDDRW beside the part.
 '
 '  !!! ALL SolidWorks API lengths are METERS, regardless of document
 '  !!! units. Inch config values below are converted at the boundary
@@ -22,6 +24,16 @@ Option Explicit
 ' template (System Options > Default Templates).
 Private Const TEMPLATE_OVERRIDE As String = ""
 
+' Full path to a .slddrt sheet format (border + title block). Blank =
+' auto-resolve: keep whatever the template already has, else pick the
+' matching standard format (e.g. "b - landscape.slddrt") from SolidWorks
+' File Locations > Sheet Formats.
+'
+' Why this exists: stock Drawing.DRWDOT does NOT embed a title block.
+' File > New shows a Sheet Format/Size dialog; the API skips that dialog,
+' so without an explicit .slddrt you get a blank sheet.
+Private Const SHEET_FORMAT_OVERRIDE As String = ""
+
 ' False (recommended): keep the template's own sheet size, so its title
 ' block stays in the right place. True: force the sheet to ANSI B
 ' (17 x 11 in) regardless of template - only sensible if the template's
@@ -32,6 +44,12 @@ Private Const FORCE_PAPER_B As Boolean = False
 Private Const MARGIN_IN As Double = 0.5          ' left / right / top margin
 Private Const MARGIN_BOTTOM_IN As Double = 2#    ' larger, to clear the title block
 Private Const GAP_IN As Double = 1#              ' gap between adjacent views
+
+' After placement (and again once dimensions exist), snap the views onto
+' the 2x2 grid using their ACTUAL outlines - dimensions included - so
+' neighboring views end up exactly GAP_IN apart and can never overlap,
+' even when the bbox-estimate placement was off.
+Private Const SPACE_OUT_VIEWS As Boolean = True
 
 ' Isometric view: False = hidden lines removed (recommended for prints),
 ' True = shaded with edges.
@@ -53,8 +71,9 @@ Private Const PREFERRED_SCALES As String = _
 Private Const PROP_MAP As String = _
     "PartNumber,Description,Revision,Material,Weight,DrawnBy,DrawnDate"
 
-' Force the new drawing to IPS units (inches) even if the default
-' drawing template is metric.
+' Force drawing length units to inches even if the template is metric.
+' Uses linear-unit prefs only (not swUnitSystem) so the template's
+' dimension style / detailing properties are left intact.
 Private Const FORCE_INCH_UNITS As Boolean = True
 
 ' Primary orthographic orientation for the drawing's "Front" slot:
@@ -93,6 +112,13 @@ Private Const ARRANGE_SPACING_IN As Double = 0.375
 ' After arrange, if view+dim outlines spill past margins, step down the
 ' preferred scale list and re-center until they fit (or scale is min).
 Private Const FIT_AFTER_DIMS As Boolean = True
+
+' And the reverse: the first-pass scale comes from conservative bbox
+' estimates (the iso reserves its full 3D diagonal), which can leave the
+' sheet half empty. When everything fits with room to spare, climb the
+' preferred-scale list using the views' REAL outlines and settle one
+' step below overflow. Requires FIT_AFTER_DIMS.
+Private Const GROW_SCALE_TO_FIT As Boolean = True
 ' ---------------------------- END CONFIG -----------------------------
 
 Private Const IN_TO_M As Double = 0.0254
@@ -161,6 +187,11 @@ Public Sub Main()
     stepName = "creating the drawing document"
     Dim swDrawModel As SldWorks.ModelDoc2
     Dim swDraw As SldWorks.DrawingDoc
+    ' When the .drwdot embeds a sheet format, SW takes paper size from the
+    ' format and ignores these args. They only matter for format-less
+    ' templates - B is a safe fallback. Do NOT pass UserDefined 0x0; that
+    ' yields a zero-size sheet and aborts setup. FORCE_PAPER_B is applied
+    ' later in SetupSheet if you really want to override the template.
     Set swDrawModel = swApp.NewDocument(tplPath, swDwgPaperBsize, _
                                         InchesToMeters(17#), InchesToMeters(11#))
     If swDrawModel Is Nothing Then
@@ -172,18 +203,20 @@ Public Sub Main()
     Set swDraw = swDrawModel
 
     If FORCE_INCH_UNITS Then
-        swDrawModel.SetUserPreferenceIntegerValue swUnitSystem, swUnitSystem_IPS
+        ApplyInchUnits swDrawModel
     End If
 
-    ' --- Sheet size, scale, third angle ------------------------------
+    ' --- Sheet size, scale, format, third angle -----------------------
     stepName = "setting up the sheet"
     Dim sheetW As Double, sheetH As Double
     Dim scaleNum As Double, scaleDen As Double
-    If Not SetupSheet(swDraw, fW, fH, tW, tH, rW, rH, pDiag, _
-                      sheetW, sheetH, scaleNum, scaleDen) Then
+    Dim setupErr As String, sheetFmtUsed As String, setupDiag As String
+    If Not SetupSheet(swApp, swDraw, fW, fH, tW, tH, rW, rH, pDiag, _
+                      sheetW, sheetH, scaleNum, scaleDen, _
+                      sheetFmtUsed, setupDiag, setupErr) Then
         CleanupTempView swModel, usedTempView
-        MsgBox "The part is too large for the sheet even at the smallest " & _
-               "preferred scale. Adjust PREFERRED_SCALES or use a larger template.", _
+        If Len(setupErr) = 0 Then setupErr = "Unknown sheet setup failure."
+        MsgBox setupErr & vbCrLf & vbCrLf & "Template:" & vbCrLf & tplPath, _
                vbExclamation, "AutoDrawing"
         Exit Sub
     End If
@@ -207,7 +240,8 @@ Public Sub Main()
     CleanupTempView swModel, usedTempView
     SetIsoDisplay vViews(VI_ISO), sc
 
-    stepName = "centering views"
+    stepName = "spacing and centering views"
+    If SPACE_OUT_VIEWS Then SpaceOutViews vViews
     CenterViewsPass swDrawModel, vViews, sheetW, sheetH
 
     ' --- Dimensions ---------------------------------------------------
@@ -237,6 +271,11 @@ Public Sub Main()
         FitAfterDimensions swDraw, swDrawModel, vViews, sheetW, sheetH, _
                            scaleNum, scaleDen
         sc = scaleNum / scaleDen
+    ElseIf SPACE_OUT_VIEWS Then
+        stepName = "spacing views after dimensions"
+        swDrawModel.EditRebuild3
+        SpaceOutViews vViews
+        CenterViewsPass swDrawModel, vViews, sheetW, sheetH
     End If
 
     ' --- Custom properties / title block ------------------------------
@@ -258,10 +297,22 @@ Public Sub Main()
     saved = SaveDrawing(swDrawModel, targetPath, saveMsg)
 
     ' --- Summary ------------------------------------------------------
+    ' Read the scale back off the sheet - if it disagrees with what was
+    ' requested, say so loudly instead of reporting the wish as fact.
+    Dim sheetScaleTxt As String
+    sheetScaleTxt = CStr(scaleNum) & ":" & CStr(scaleDen)
+    Dim endN As Double, endD As Double
+    If GetSheetScale(swDraw.GetCurrentSheet, endN, endD) Then
+        If Abs(endN / endD - scaleNum / scaleDen) > 0.000001 Then
+            sheetScaleTxt = sheetScaleTxt & " requested - BUT SHEET REPORTS " & _
+                            CStr(endN) & ":" & CStr(endD)
+        End If
+    End If
+
     Dim msg As String
     msg = "Drawing created for:" & vbCrLf & partPath & vbCrLf & vbCrLf & _
           "Orientation: " & orientLabel & vbCrLf & _
-          "Sheet scale: " & CStr(scaleNum) & ":" & CStr(scaleDen) & vbCrLf & _
+          "Sheet scale: " & sheetScaleTxt & vbCrLf & _
           "Dimensions: " & CStr(dimCount) & " (" & dimSource & ")"
     If filteredOut > 0 Then
         msg = msg & vbCrLf & "Filtered out: " & CStr(filteredOut)
@@ -272,6 +323,17 @@ Public Sub Main()
     msg = msg & vbCrLf & "Properties copied: " & CStr(propCount)
     If Len(missingProps) > 0 Then
         msg = msg & vbCrLf & "Missing part properties: " & missingProps
+    End If
+    If Len(sheetFmtUsed) > 0 Then
+        msg = msg & vbCrLf & "Sheet format: " & sheetFmtUsed
+    Else
+        msg = msg & vbCrLf & _
+              "Sheet format: NONE FOUND - no title block on this sheet. " & _
+              "Set SHEET_FORMAT_OVERRIDE to your .slddrt."
+    End If
+    msg = msg & vbCrLf & "Template: " & tplPath
+    If Len(setupDiag) > 0 Then
+        msg = msg & vbCrLf & vbCrLf & "--- Sheet diagnostics ---" & vbCrLf & setupDiag
     End If
     msg = msg & vbCrLf & vbCrLf & saveMsg & vbCrLf & vbCrLf & _
           "Review dimension placement - some manual cleanup is expected."
@@ -467,17 +529,27 @@ End Sub
 
 ' ---------------------------------------------------------------------
 ' Sheet setup: read actual sheet size, compute + snap the scale from the
-' oriented layout footprint, apply scale + third-angle via SetProperties2.
+' oriented layout footprint, then apply scale WITHOUT rebuilding the
+' sheet format. SetProperties2 is only used when FORCE_PAPER_B actually
+' changes paper size - it is known to drop title blocks / .slddrt content
+' when paper/template args are rewritten.
 ' Must run BEFORE views are placed so they adopt the sheet scale.
 ' ---------------------------------------------------------------------
-Private Function SetupSheet(swDraw As SldWorks.DrawingDoc, _
+Private Function SetupSheet(swApp As SldWorks.SldWorks, _
+                            swDraw As SldWorks.DrawingDoc, _
                             fW As Double, fH As Double, _
                             tW As Double, tH As Double, _
                             rW As Double, rH As Double, _
                             pDiag As Double, _
                             ByRef sheetW As Double, ByRef sheetH As Double, _
-                            ByRef scaleNum As Double, ByRef scaleDen As Double) As Boolean
+                            ByRef scaleNum As Double, ByRef scaleDen As Double, _
+                            ByRef sheetFmtUsed As String, _
+                            ByRef diagInfo As String, _
+                            ByRef setupErr As String) As Boolean
     SetupSheet = False
+    setupErr = ""
+    sheetFmtUsed = ""
+    diagInfo = ""
 
     Dim swSheet As SldWorks.Sheet
     Set swSheet = swDraw.GetCurrentSheet
@@ -485,10 +557,29 @@ Private Function SetupSheet(swDraw As SldWorks.DrawingDoc, _
     Dim vProps As Variant
     vProps = swSheet.GetProperties
     Dim paperSize As Long, templateIn As Long
+    Dim firstAngle As Boolean
     paperSize = CLng(vProps(0))
     templateIn = CLng(vProps(1))
-    sheetW = CDbl(vProps(5))
-    sheetH = CDbl(vProps(6))
+    firstAngle = CBool(vProps(4))
+
+    ' GetSize returns real extents even when GetProperties reports 0x0 for
+    ' standard paper sizes. Fall back through props -> enum map.
+    sheetW = 0#: sheetH = 0#
+    On Error Resume Next
+    swSheet.GetSize sheetW, sheetH
+    On Error GoTo 0
+    If sheetW <= 0 Or sheetH <= 0 Then
+        sheetW = CDbl(vProps(5))
+        sheetH = CDbl(vProps(6))
+    End If
+
+    ' Existing format path from the template (often empty for stock .drwdot).
+    Dim fmtPath As String
+    On Error Resume Next
+    fmtPath = swSheet.GetTemplateName
+    On Error GoTo 0
+    Dim tplFmtName As String
+    tplFmtName = fmtPath
 
     If FORCE_PAPER_B Then
         paperSize = swDwgPaperBsize
@@ -496,13 +587,37 @@ Private Function SetupSheet(swDraw As SldWorks.DrawingDoc, _
         sheetH = InchesToMeters(11#)
     ElseIf sheetW <= 0 Or sheetH <= 0 Then
         PaperSizeDims paperSize, sheetW, sheetH
-        If sheetW <= 0 Then Exit Function
+        If sheetW <= 0 Then
+            setupErr = "Could not determine the drawing sheet size from the template."
+            Exit Function
+        End If
+    End If
+
+    ' Resolve a .slddrt when the sheet has no format at all (stock
+    ' Drawing.DRWDOT), or when it references one but renders no content
+    ' (phantom reference - name kept, geometry/notes gone). A template
+    ' whose .slddrt is missing on disk but whose EMBEDDED title block is
+    ' real still shows notes, and is left alone.
+    Dim needFmt As Boolean
+    needFmt = (Len(fmtPath) = 0)
+    If Not needFmt Then needFmt = SheetFormatLooksEmpty(swDraw)
+    If Len(SHEET_FORMAT_OVERRIDE) > 0 Then
+        fmtPath = SHEET_FORMAT_OVERRIDE
+        needFmt = True
+    ElseIf needFmt Then
+        fmtPath = ResolveSheetFormatPath(swApp, paperSize, sheetW, sheetH)
     End If
 
     Dim availW As Double, availH As Double
     availW = sheetW - 2# * InchesToMeters(MARGIN_IN)
     availH = sheetH - InchesToMeters(MARGIN_IN) - InchesToMeters(MARGIN_BOTTOM_IN)
-    If availW - InchesToMeters(GAP_IN) <= 0 Or availH - InchesToMeters(GAP_IN) <= 0 Then Exit Function
+    If availW - InchesToMeters(GAP_IN) <= 0 Or availH - InchesToMeters(GAP_IN) <= 0 Then
+        setupErr = "Sheet usable area is too small after margins " & _
+                   "(" & Format$(sheetW / IN_TO_M, "0.00") & " x " & _
+                   Format$(sheetH / IN_TO_M, "0.00") & " in). " & _
+                   "Check MARGIN_* constants or the template sheet size."
+        Exit Function
+    End If
 
     ' 2x2 grid footprint in unscaled model meters.
     Dim col1m As Double, col2m As Double, row1m As Double, row2m As Double
@@ -512,15 +627,361 @@ Private Function SetupSheet(swDraw As SldWorks.DrawingDoc, _
     sW = (availW - InchesToMeters(GAP_IN)) / (col1m + col2m)
     sH = (availH - InchesToMeters(GAP_IN)) / (row1m + row2m)
     rawScale = IIf(sW < sH, sW, sH)
-    If rawScale <= 0 Then Exit Function
+    If rawScale <= 0 Then
+        setupErr = "The part is too large for the sheet even at the smallest " & _
+                   "preferred scale. Adjust PREFERRED_SCALES or use a larger template."
+        Exit Function
+    End If
 
     SnapToPreferredScale rawScale, scaleNum, scaleDen
 
-    swSheet.SetProperties2 paperSize, templateIn, scaleNum, scaleDen, _
-                           False, sheetW, sheetH, False
+    Dim sheetName As String
+    sheetName = swSheet.GetName
+
+    Dim fmtLoadNote As String
+    fmtLoadNote = "skipped (template already has a real format)"
+    If needFmt And Len(fmtPath) > 0 And Len(Dir$(fmtPath)) > 0 Then
+        ' Load the sheet format - the API equivalent of the File > New
+        ' "Sheet Format/Size" dialog. Argument order per API help:
+        ' Name, PaperSize, TemplateIn, Scale1, Scale2, FirstAngle,
+        ' TemplateName, Width, Height, PropertyViewName.
+        Dim fmtLoaded As Boolean
+        On Error Resume Next
+        fmtLoaded = swDraw.SetupSheet4(sheetName, paperSize, swDwgTemplateCustom, _
+                                       scaleNum, scaleDen, firstAngle, fmtPath, _
+                                       sheetW, sheetH, "")
+        On Error GoTo 0
+        fmtLoadNote = "SetupSheet4=" & CStr(fmtLoaded)
+        If Not fmtLoaded Then
+            ' Fallback: point the sheet at the .slddrt and reload it.
+            ' ReloadTemplate is called late-bound so older type libraries
+            ' without it still compile.
+            Dim oSheet As Object
+            On Error Resume Next
+            swSheet.SetTemplateName fmtPath
+            Set oSheet = swSheet
+            oSheet.ReloadTemplate True
+            On Error GoTo 0
+            fmtLoadNote = fmtLoadNote & " + ReloadTemplate fallback"
+        End If
+        ' SetupSheet4/ReloadTemplate can rebuild the sheet behind this
+        ' pointer - calls on the old object can succeed yet change
+        ' nothing visible. Re-fetch before touching the sheet again.
+        Set swSheet = swDraw.GetCurrentSheet
+    ElseIf needFmt Then
+        fmtLoadNote = "FAILED - no matching .slddrt found on this machine"
+    End If
+
+    ' Report the format the sheet ACTUALLY references, not what was asked.
+    Dim fmtCheck As String
+    On Error Resume Next
+    fmtCheck = swSheet.GetTemplateName
+    On Error GoTo 0
+    If Len(fmtCheck) > 0 Then
+        sheetFmtUsed = fmtCheck
+        If SheetFormatLooksEmpty(swDraw) Then
+            sheetFmtUsed = sheetFmtUsed & " (WARNING: no visible content)"
+        End If
+    End If
+
+    ' Apply the computed scale and VERIFY it stuck (a template default
+    ' left in place makes views render oversized). Retry on a freshly
+    ' fetched sheet object; last resort is SetProperties2, which is known
+    ' to stick but can drop sheet formats - only safe when the sheet has
+    ' no format anyway.
+    Dim scaleSet As Boolean
+    On Error Resume Next
+    scaleSet = swSheet.SetScale(scaleNum, scaleDen, True, True)
+    On Error GoTo 0
+    If Not SheetScaleMatches(swSheet, scaleNum, scaleDen) Then
+        Set swSheet = swDraw.GetCurrentSheet
+        On Error Resume Next
+        scaleSet = swSheet.SetScale(scaleNum, scaleDen, True, True)
+        On Error GoTo 0
+    End If
+    If Not SheetScaleMatches(swSheet, scaleNum, scaleDen) And Len(fmtCheck) = 0 Then
+        On Error Resume Next
+        swSheet.SetProperties2 paperSize, templateIn, scaleNum, scaleDen, _
+                               firstAngle, sheetW, sheetH, False
+        On Error GoTo 0
+    End If
+
+    Dim actN As Double, actD As Double
+    actN = 0#: actD = 1#
+    Set swSheet = swDraw.GetCurrentSheet
+    GetSheetScale swSheet, actN, actD
+
+    diagInfo = "Sheet " & Format$(sheetW / IN_TO_M, "0.00") & " x " & _
+               Format$(sheetH / IN_TO_M, "0.00") & " in, paper enum " & _
+               CStr(paperSize) & vbCrLf & _
+               "Template format ref: " & _
+               IIf(Len(tplFmtName) > 0, tplFmtName, "(none)") & vbCrLf & _
+               "Needed a format: " & CStr(needFmt) & _
+               IIf(needFmt, " - resolved: " & _
+                   IIf(Len(fmtPath) > 0, fmtPath, "(nothing found)"), "") & vbCrLf & _
+               "Format load: " & fmtLoadNote & vbCrLf & _
+               "Scale: computed " & CStr(scaleNum) & ":" & CStr(scaleDen) & _
+               " (raw " & Format$(rawScale, "0.00") & "), SetScale=" & _
+               CStr(scaleSet) & ", sheet now " & CStr(actN) & ":" & CStr(actD) & _
+               IIf(SheetScaleMatches(swSheet, scaleNum, scaleDen), "", "  <-- MISMATCH")
+
+    On Error Resume Next
+    swSheet.SheetFormatVisible = True
+    On Error GoTo 0
 
     SetupSheet = True
 End Function
+
+' Sheet scale as reported by the sheet itself (GetProperties 2/3).
+Private Function GetSheetScale(swSheet As SldWorks.Sheet, _
+                               ByRef numOut As Double, _
+                               ByRef denOut As Double) As Boolean
+    GetSheetScale = False
+    On Error Resume Next
+    Dim vP As Variant
+    vP = swSheet.GetProperties
+    If IsEmpty(vP) Then
+        On Error GoTo 0
+        Exit Function
+    End If
+    numOut = CDbl(vP(2))
+    denOut = CDbl(vP(3))
+    GetSheetScale = (denOut > 0#)
+    On Error GoTo 0
+End Function
+
+Private Function SheetScaleMatches(swSheet As SldWorks.Sheet, _
+                                   num As Double, den As Double) As Boolean
+    SheetScaleMatches = False
+    Dim n As Double, dv As Double
+    If Not GetSheetScale(swSheet, n, dv) Then Exit Function
+    If n <= 0# Or num <= 0# Or den <= 0# Then Exit Function
+    SheetScaleMatches = Abs(n / dv - num / den) < 0.000001
+End Function
+
+' True when the sheet shows no format content. Border/title-block text
+' lives on the drawing's first (sheet) view, and every real title block
+' carries notes - zero notes means nothing is actually drawn, even if
+' GetTemplateName still returns a name.
+Private Function SheetFormatLooksEmpty(swDraw As SldWorks.DrawingDoc) As Boolean
+    SheetFormatLooksEmpty = True
+    On Error Resume Next
+    Dim swSheetView As SldWorks.View
+    Set swSheetView = swDraw.GetFirstView
+    If swSheetView Is Nothing Then
+        On Error GoTo 0
+        Exit Function
+    End If
+    Dim vNotes As Variant
+    vNotes = swSheetView.GetNotes
+    If IsArray(vNotes) Then
+        SheetFormatLooksEmpty = (UBound(vNotes) < LBound(vNotes))
+    ElseIf Not IsEmpty(vNotes) Then
+        SheetFormatLooksEmpty = False
+    End If
+    On Error GoTo 0
+End Function
+
+' ---------------------------------------------------------------------
+' Find a .slddrt matching the sheet paper size.
+' Order: document "new sheet format" pref (if set), File Locations >
+' Sheet Formats folders, then standard install paths.
+' ---------------------------------------------------------------------
+Private Function ResolveSheetFormatPath(swApp As SldWorks.SldWorks, _
+                                        paperSize As Long, _
+                                        sheetW As Double, sheetH As Double) As String
+    ResolveSheetFormatPath = ""
+
+    Dim candidate As String
+
+    ' 0) Explicit default sheet format for new sheets (document property
+    ' seed / last-used format). Often already a full .slddrt path.
+    On Error Resume Next
+    candidate = swApp.GetUserPreferenceStringValue(swFileLocationsNewSheetFormat)
+    On Error GoTo 0
+    If Len(candidate) > 0 Then
+        If LCase$(Right$(candidate, 7)) = ".slddrt" And Len(Dir$(candidate)) > 0 Then
+            ResolveSheetFormatPath = candidate
+            Exit Function
+        End If
+    End If
+
+    Dim fileName As String, prefix As String
+    fileName = SheetFormatFileName(paperSize, sheetW, sheetH)
+    If Len(fileName) = 0 Then Exit Function
+    prefix = Split(fileName, " ")(0)   ' size letter: "b", "a4", ...
+
+    Dim folders() As String
+    folders = Split(SheetFormatFolderList(swApp), ";")
+
+    ' Pass 1: the standard install file name in every known folder.
+    ' Pass 2: any .slddrt starting with the same size prefix (covers
+    ' renamed company formats like "B-Landscape TitleBlock.slddrt").
+    ' Never falls back to a different paper size - a wrong-size format
+    ' puts the title block off the sheet.
+    ' Resume Next: a malformed File Locations entry makes Dir$ raise
+    ' instead of returning "" - skip it, don't abort the macro. Every
+    ' hit/found is pre-cleared so a swallowed error reads as "no match"
+    ' rather than looping on a stale value.
+    Dim pass As Long, f As Long
+    Dim folder As String, hit As String, found As String
+    On Error Resume Next
+    For pass = 1 To 2
+        For f = LBound(folders) To UBound(folders)
+            folder = Trim$(folders(f))
+            If Len(folder) > 0 Then
+                If pass = 1 Then
+                    candidate = JoinPath(folder, fileName)
+                    found = ""
+                    found = Dir$(candidate)
+                    If Len(found) > 0 Then
+                        ResolveSheetFormatPath = candidate
+                        Exit Function
+                    End If
+                Else
+                    hit = ""
+                    hit = Dir$(JoinPath(folder, prefix & "*.slddrt"))
+                    Do While Len(hit) > 0
+                        ' Reject longer size names sharing the prefix
+                        ' ("a*" must not match "a0 - landscape").
+                        If Not IsNumeric(Mid$(LCase$(hit), Len(prefix) + 1, 1)) Then
+                            ResolveSheetFormatPath = JoinPath(folder, hit)
+                            Exit Function
+                        End If
+                        hit = ""
+                        hit = Dir$()
+                    Loop
+                End If
+            End If
+        Next f
+    Next pass
+    On Error GoTo 0
+End Function
+
+' Candidate sheet-format folders, ";"-joined: File Locations > Sheet
+' Formats first, then every installed SOLIDWORKS version's sheetformat
+' folder (newest version first, english before other languages).
+Private Function SheetFormatFolderList(swApp As SldWorks.SldWorks) As String
+    Dim list As String
+
+    Dim locStr As String
+    On Error Resume Next
+    locStr = swApp.GetUserPreferenceStringValue(swFileLocationsSheetFormat)
+    On Error GoTo 0
+    If Len(locStr) > 0 Then
+        ' SW joins multiple folders with ; and sometimes newline.
+        locStr = Replace(locStr, vbCrLf, ";")
+        locStr = Replace(locStr, vbLf, ";")
+        list = locStr
+    End If
+
+    Dim baseDir As String
+    baseDir = Environ$("ProgramData")
+    If Len(baseDir) = 0 Then baseDir = "C:\ProgramData"
+    baseDir = baseDir & "\SolidWorks\"
+
+    ' Collect "SOLIDWORKS *" dirs first - Dir$ enumerations cannot nest.
+    Dim vers(0 To 20) As String, nVers As Long
+    Dim d As String
+    On Error Resume Next
+    d = Dir$(baseDir & "SOLIDWORKS*", vbDirectory)
+    Do While Len(d) > 0 And nVers <= UBound(vers)
+        vers(nVers) = d
+        nVers = nVers + 1
+        d = ""
+        d = Dir$()
+    Loop
+    On Error GoTo 0
+
+    ' Newest first ("SOLIDWORKS 2026" > "SOLIDWORKS 2025" alphabetically).
+    Dim i As Long, j As Long, tmp As String
+    For i = 0 To nVers - 2
+        For j = i + 1 To nVers - 1
+            If vers(j) > vers(i) Then
+                tmp = vers(i): vers(i) = vers(j): vers(j) = tmp
+            End If
+        Next j
+    Next i
+
+    Dim langDir As String, lang As String
+    For i = 0 To nVers - 1
+        langDir = baseDir & vers(i) & "\lang\"
+        list = list & ";" & langDir & "english\sheetformat"
+        On Error Resume Next
+        lang = ""
+        lang = Dir$(langDir & "*", vbDirectory)
+        Do While Len(lang) > 0
+            If lang <> "." And lang <> ".." And LCase$(lang) <> "english" Then
+                list = list & ";" & langDir & lang & "\sheetformat"
+            End If
+            lang = ""
+            lang = Dir$()
+        Loop
+        On Error GoTo 0
+    Next i
+
+    SheetFormatFolderList = list
+End Function
+
+' Standard English sheet-format file names used by SolidWorks install.
+Private Function SheetFormatFileName(paperSize As Long, _
+                                     sheetW As Double, sheetH As Double) As String
+    Dim landscape As Boolean
+    landscape = (sheetW >= sheetH) Or (sheetW <= 0 And sheetH <= 0)
+
+    Select Case paperSize
+        Case swDwgPaperAsize
+            SheetFormatFileName = IIf(landscape, "a - landscape.slddrt", "a - portrait.slddrt")
+        Case swDwgPaperAsizeVertical
+            SheetFormatFileName = "a - portrait.slddrt"
+        Case swDwgPaperBsize
+            SheetFormatFileName = IIf(landscape, "b - landscape.slddrt", "b - portrait.slddrt")
+        Case swDwgPaperCsize
+            SheetFormatFileName = IIf(landscape, "c - landscape.slddrt", "c - portrait.slddrt")
+        Case swDwgPaperDsize
+            SheetFormatFileName = IIf(landscape, "d - landscape.slddrt", "d - portrait.slddrt")
+        Case swDwgPaperEsize
+            SheetFormatFileName = IIf(landscape, "e - landscape.slddrt", "e - portrait.slddrt")
+        Case swDwgPaperA4size
+            SheetFormatFileName = IIf(landscape, "a4 - landscape.slddrt", "a4 - portrait.slddrt")
+        Case swDwgPaperA4sizeVertical
+            SheetFormatFileName = "a4 - portrait.slddrt"
+        Case swDwgPaperA3size
+            SheetFormatFileName = IIf(landscape, "a3 - landscape.slddrt", "a3 - portrait.slddrt")
+        Case swDwgPaperA2size
+            SheetFormatFileName = IIf(landscape, "a2 - landscape.slddrt", "a2 - portrait.slddrt")
+        Case swDwgPaperA1size
+            SheetFormatFileName = IIf(landscape, "a1 - landscape.slddrt", "a1 - portrait.slddrt")
+        Case swDwgPaperA0size
+            SheetFormatFileName = IIf(landscape, "a0 - landscape.slddrt", "a0 - portrait.slddrt")
+        Case Else
+            ' User-defined / unknown: guess ANSI B landscape (most common US).
+            SheetFormatFileName = "b - landscape.slddrt"
+    End Select
+End Function
+
+Private Function JoinPath(folder As String, fileName As String) As String
+    If Len(folder) = 0 Then
+        JoinPath = fileName
+    ElseIf Right$(folder, 1) = "\" Or Right$(folder, 1) = "/" Then
+        JoinPath = folder & fileName
+    Else
+        JoinPath = folder & "\" & fileName
+    End If
+End Function
+
+' ---------------------------------------------------------------------
+' Set drawing length units to inches without calling swUnitSystem,
+' which resets detailing / dimension-document properties to stock IPS
+' defaults and wipes the template's dimension style.
+' ---------------------------------------------------------------------
+Private Sub ApplyInchUnits(swDrawModel As SldWorks.ModelDoc2)
+    On Error Resume Next
+    ' swUnitsLinear only - do NOT set swUnitSystem here.
+    swDrawModel.SetUserPreferenceIntegerValue swUnitsLinear, swINCHES
+    swDrawModel.SetUserPreferenceIntegerValue swUnitsDualLinear, swINCHES
+    On Error GoTo 0
+End Sub
 
 Private Sub LayoutFootprint(fW As Double, fH As Double, _
                             tW As Double, tH As Double, _
@@ -738,6 +1199,90 @@ Private Function GroupOutline(vViews() As SldWorks.View, _
     Next i
 End Function
 
+' ---------------------------------------------------------------------
+' Space views out on the 2x2 grid from their ACTUAL outlines (which
+' include attached dimensions), so estimate errors or dimension growth
+' can never leave views overlapping. Projected Top/Right children are
+' alignment-locked to the primary, so each is moved only along its free
+' axis; the iso is unaligned and gets both. Neighboring outlines end up
+' exactly GAP_IN apart, which also tightens over-generous placements.
+' ---------------------------------------------------------------------
+Private Sub SpaceOutViews(vViews() As SldWorks.View)
+    On Error Resume Next
+
+    Dim gapM As Double
+    gapM = InchesToMeters(GAP_IN)
+
+    ' "outR" not "oR" - VBA is case-insensitive, so oR collides with the
+    ' reserved keyword Or and fails to compile.
+    Dim outF As Variant, outT As Variant, outR As Variant, outI As Variant
+    outF = vViews(VI_FRONT).GetOutline
+    If IsEmpty(outF) Then Exit Sub
+
+    Dim d As Double
+
+    ' Top: outline bottom sits gapM above the primary's outline top.
+    ' The cached outline is shifted by the same delta instead of re-read,
+    ' so stale outlines before a rebuild can't skew the iso step below.
+    outT = vViews(VI_TOP).GetOutline
+    If Not IsEmpty(outT) Then
+        d = (CDbl(outF(3)) + gapM) - CDbl(outT(1))
+        MoveViewBy vViews(VI_TOP), 0#, d
+        outT(1) = CDbl(outT(1)) + d
+        outT(3) = CDbl(outT(3)) + d
+    End If
+
+    ' Right: outline left sits gapM right of the primary's outline right.
+    outR = vViews(VI_RIGHT).GetOutline
+    If Not IsEmpty(outR) Then
+        d = (CDbl(outF(2)) + gapM) - CDbl(outR(0))
+        MoveViewBy vViews(VI_RIGHT), d, 0#
+        outR(0) = CDbl(outR(0)) + d
+        outR(2) = CDbl(outR(2)) + d
+    End If
+
+    ' Iso: into the top-right cell - right of the Front/Top column
+    ' (aligned with Right's left edge) and above the Front/Right row
+    ' (aligned with Top's bottom edge). The scale search already reserved
+    ' this corner cell via pDiag in LayoutFootprint.
+    outI = vViews(VI_ISO).GetOutline
+    If IsEmpty(outI) Then
+        On Error GoTo 0
+        Exit Sub
+    End If
+
+    Dim isoLeft As Double, isoBottom As Double
+    isoLeft = CDbl(outF(2)) + gapM
+    If Not IsEmpty(outR) Then
+        If CDbl(outR(0)) > isoLeft Then isoLeft = CDbl(outR(0))
+    End If
+    If Not IsEmpty(outT) Then
+        If CDbl(outT(2)) + gapM > isoLeft Then isoLeft = CDbl(outT(2)) + gapM
+    End If
+
+    isoBottom = CDbl(outF(3)) + gapM
+    If Not IsEmpty(outT) Then
+        If CDbl(outT(1)) > isoBottom Then isoBottom = CDbl(outT(1))
+    End If
+    If Not IsEmpty(outR) Then
+        If CDbl(outR(3)) + gapM > isoBottom Then isoBottom = CDbl(outR(3)) + gapM
+    End If
+
+    MoveViewBy vViews(VI_ISO), isoLeft - CDbl(outI(0)), isoBottom - CDbl(outI(1))
+    On Error GoTo 0
+End Sub
+
+' Setting Position on an aligned projected view only moves it along its
+' free axis - SolidWorks clamps the locked one, so this is always safe.
+Private Sub MoveViewBy(swView As SldWorks.View, dx As Double, dy As Double)
+    If Abs(dx) < 0.00001 And Abs(dy) < 0.00001 Then Exit Sub
+    Dim vPos As Variant
+    vPos = swView.Position
+    vPos(0) = CDbl(vPos(0)) + dx
+    vPos(1) = CDbl(vPos(1)) + dy
+    swView.Position = vPos
+End Sub
+
 Private Function ViewsFitInMargins(vViews() As SldWorks.View, _
                                    sheetW As Double, sheetH As Double) As Boolean
     ViewsFitInMargins = False
@@ -772,8 +1317,29 @@ Private Sub FitAfterDimensions(swDraw As SldWorks.DrawingDoc, _
     Dim swSheet As SldWorks.Sheet
     Set swSheet = swDraw.GetCurrentSheet
 
+    ' Second chance for the sheet scale, now that views exist: re-assert
+    ' if the early SetupSheet call did not stick. SetProperties2 is the
+    ' last resort and only touched when the sheet carries no format.
+    If Not SheetScaleMatches(swSheet, scaleNum, scaleDen) Then
+        swSheet.SetScale scaleNum, scaleDen, True, True
+        If Not SheetScaleMatches(swSheet, scaleNum, scaleDen) Then
+            Dim fmtName As String
+            fmtName = ""
+            fmtName = swSheet.GetTemplateName
+            If Len(fmtName) = 0 Then
+                Dim vP As Variant
+                vP = swSheet.GetProperties
+                If IsArray(vP) Then
+                    swSheet.SetProperties2 CLng(vP(0)), CLng(vP(1)), _
+                        scaleNum, scaleDen, CBool(vP(4)), sheetW, sheetH, False
+                End If
+            End If
+        End If
+    End If
+
     For guard = 1 To 12
         swDrawModel.EditRebuild3
+        If SPACE_OUT_VIEWS Then SpaceOutViews vViews
         CenterViewsPass swDrawModel, vViews, sheetW, sheetH
         swDrawModel.EditRebuild3
 
@@ -784,9 +1350,60 @@ Private Sub FitAfterDimensions(swDraw As SldWorks.DrawingDoc, _
         SetIsoDisplay vViews(VI_ISO), scaleNum / scaleDen
     Next guard
 
+    ' Grow pass: climb toward the large end of PREFERRED_SCALES while the
+    ' real outlines still fit; on the first overflow, back off one step.
+    If GROW_SCALE_TO_FIT Then
+        For guard = 1 To 12
+            If Not ViewsFitInMargins(vViews, sheetW, sheetH) Then Exit For
+            If Not StepUpScale(scaleNum, scaleDen) Then Exit For
+
+            swSheet.SetScale scaleNum, scaleDen, True, True
+            SetIsoDisplay vViews(VI_ISO), scaleNum / scaleDen
+            swDrawModel.EditRebuild3
+            If SPACE_OUT_VIEWS Then SpaceOutViews vViews
+            CenterViewsPass swDrawModel, vViews, sheetW, sheetH
+            swDrawModel.EditRebuild3
+
+            If Not ViewsFitInMargins(vViews, sheetW, sheetH) Then
+                ' One step too far - back off and let the tail re-settle.
+                StepDownScale scaleNum, scaleDen
+                swSheet.SetScale scaleNum, scaleDen, True, True
+                SetIsoDisplay vViews(VI_ISO), scaleNum / scaleDen
+                swDrawModel.EditRebuild3
+                Exit For
+            End If
+        Next guard
+    End If
+
+    swDrawModel.EditRebuild3
+    If SPACE_OUT_VIEWS Then SpaceOutViews vViews
     CenterViewsPass swDrawModel, vViews, sheetW, sheetH
     On Error GoTo 0
 End Sub
+
+' Move one step toward the LARGE end of PREFERRED_SCALES. False if already
+' on the largest entry or current scale is not in the table.
+Private Function StepUpScale(ByRef scaleNum As Double, _
+                             ByRef scaleDen As Double) As Boolean
+    StepUpScale = False
+    Dim entries() As String
+    entries = Split(PREFERRED_SCALES, ",")
+
+    Dim i As Long, parts() As String
+    Dim n As Double, d As Double
+    For i = LBound(entries) To UBound(entries)
+        parts = Split(Trim$(entries(i)), ":")
+        n = CDbl(parts(0)): d = CDbl(parts(1))
+        If Abs(n - scaleNum) < 0.0000001 And Abs(d - scaleDen) < 0.0000001 Then
+            If i <= LBound(entries) Then Exit Function
+            parts = Split(Trim$(entries(i - 1)), ":")
+            scaleNum = CDbl(parts(0))
+            scaleDen = CDbl(parts(1))
+            StepUpScale = True
+            Exit Function
+        End If
+    Next i
+End Function
 
 ' Move one step toward the small end of PREFERRED_SCALES. False if already
 ' on the smallest entry or current scale is not in the table.
