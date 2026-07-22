@@ -12,3 +12,5 @@
 *.SLDDRW
 *.SLDPRT
 *.SLDASM
+.pi/extensions/emdash-hook.ts
+NUL

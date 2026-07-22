@@ -3,8 +3,10 @@
 Creates a drawing for the **active part document** with one click:
 
 - New drawing from your default drawing template (keeps its sheet size; forces third-angle projection)
-- Front, Top, Right + Isometric (HLR) views, auto-scaled to a standard scale and centered on the sheet
-- Model dimensions (marked for drawing) inserted into Front → Top → Right, deduplicated, auto-arranged
+- **Smart primary view** (largest bbox face by default) + projected Top/Right + Isometric (HLR), auto-scaled and centered
+- Dimensions on orthographic views: import model dims when present (marked-for-drawing + hole-wizard first, then unmarked/all); if none, **Autodimension** (ordinate on plate-like parts, else baseline)
+- **Dimension filters**: drop tiny sizes, cross-view value duplicates, optional per-view cap; then **Auto Arrange**
+- **Post-dim fit**: if view+dim outlines spill past margins, step down the preferred scale and re-center
 - Part custom properties copied to the drawing so title-block `$PRPSHEET:` / `$PRP:` notes populate
 - Saves `<PartName>.SLDDRW` next to the part (prompts before overwriting)
 
@@ -14,16 +16,24 @@ Expect ~90% automation: dimension placement is auto-arranged but usually needs a
 
 1. Open a **part** (`.SLDPRT`) that has been saved to disk.
 2. Tools > Macro > Run… > select `AutoDrawing.swp` > runs `Main`.
-3. Review the summary dialog (scale chosen, dimensions inserted, any missing properties).
+3. Review the summary dialog (orientation, scale, dimension source/count, filtered count, missing properties).
 
 Requirements: SolidWorks 2025, a default drawing template configured under
 System Options > File Locations / Default Templates (or set `TEMPLATE_OVERRIDE` in the config section).
 
 ## Configuration
 
-All knobs are constants at the top of `src/AutoDrawing.bas`: paper size, margins, view gap,
-iso shaded vs HLR, overwrite behavior (prompt/overwrite/skip), preferred scale table, and the
-list of custom properties copied to the drawing.
+All knobs are constants at the top of `src/AutoDrawing.bas`:
+
+| Constant | Role |
+| --- | --- |
+| `ORIENT_MODE` | `0` fixed `*Front`; `1` best-face primary (default); `2` current model view as primary |
+| `AUTODIM_FALLBACK` | Reference dims when the part has no model dimensions |
+| `PLATE_ASPECT_RATIO` / `AUTODIM_ORDINATE_PLATES` | Ordinate autodim for thin parts |
+| `FILTER_DIMS` / `MIN_DIM_IN` / `DIM_VALUE_TOL_IN` / `MAX_DIMS_PER_VIEW` | Dimension cleanup |
+| `ARRANGE_DIMS` / `ARRANGE_SPACING_IN` | Auto Arrange |
+| `FIT_AFTER_DIMS` | Scale-down + re-center after dimensions |
+| plus | margins, gap, iso display, overwrite mode, scale table, property map, template |
 
 ## Building the `.swp` from source
 

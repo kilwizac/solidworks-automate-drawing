@@ -5,10 +5,12 @@ Option Explicit
 '  AutoDrawing - SolidWorks 2025 drawing automation (parts only)
 '
 '  Run with a saved part (.SLDPRT) active. Creates a drawing from the
-'  default drawing template: Front / Top / Right + Isometric views,
-'  auto-scaled to a standard scale and centered, model dimensions
-'  inserted and auto-arranged, part custom properties copied to the
-'  drawing, then saved as <PartName>.SLDDRW beside the part.
+'  default drawing template: primary orthographic + projected Top/Right
+'  + Isometric, auto-scaled to a standard scale and centered, dimensions
+'  inserted (model dims when available, else drawing autodimension),
+'  filtered and auto-arranged, then refit/recentered if dims overflow
+'  the sheet. Part custom properties copied; saved as <PartName>.SLDDRW
+'  beside the part.
 '
 '  !!! ALL SolidWorks API lengths are METERS, regardless of document
 '  !!! units. Inch config values below are converted at the boundary
@@ -54,9 +56,47 @@ Private Const PROP_MAP As String = _
 ' Force the new drawing to IPS units (inches) even if the default
 ' drawing template is metric.
 Private Const FORCE_INCH_UNITS As Boolean = True
+
+' Primary orthographic orientation for the drawing's "Front" slot:
+' 0 = always model *Front / *Top / *Right (legacy)
+' 1 = largest face of the bounding box becomes the primary view (default)
+' 2 = freeze the part's current model orientation as primary (temp named
+'     view), with layout sizing still from the best-face bbox estimate
+Private Const ORIENT_MODE As Long = 1
+
+' When the part has no importable model dimensions, create reference
+' dimensions with DrawingDoc::AutoDimension on each orthographic view.
+' False = leave the drawing undimensioned if model import finds nothing.
+Private Const AUTODIM_FALLBACK As Boolean = True
+
+' If the part is plate-like (thinnest/longest <= this ratio), autodim
+' uses ordinate schemes instead of baseline - cleaner for flats.
+Private Const PLATE_ASPECT_RATIO As Double = 0.25
+Private Const AUTODIM_ORDINATE_PLATES As Boolean = True
+
+' Drop / thin out low-value dimensions after insert/autodim.
+Private Const FILTER_DIMS As Boolean = True
+' Delete linear/radial/diameter dims smaller than this (inches).
+Private Const MIN_DIM_IN As Double = 0.05
+' Values within this tolerance (inches) count as duplicates across views.
+Private Const DIM_VALUE_TOL_IN As Double = 0.001
+' After filters, keep at most this many dims per orthographic view
+' (largest by absolute value). 0 = no cap.
+Private Const MAX_DIMS_PER_VIEW As Long = 12
+
+' After dims are inserted (model or autodim), run Tools > Align >
+' Auto Arrange Dimensions per orthographic view. Spacing is the gap
+' between stacked parallel dimensions, in inches of paper.
+Private Const ARRANGE_DIMS As Boolean = True
+Private Const ARRANGE_SPACING_IN As Double = 0.375
+
+' After arrange, if view+dim outlines spill past margins, step down the
+' preferred scale list and re-center until they fit (or scale is min).
+Private Const FIT_AFTER_DIMS As Boolean = True
 ' ---------------------------- END CONFIG -----------------------------
 
 Private Const IN_TO_M As Double = 0.0254
+Private Const ORIENT_TEMP_VIEW As String = "_AutoDrawing_Primary"
 
 ' View index order used throughout: 0=Front, 1=Top, 2=Right, 3=Iso
 Private Const VI_FRONT As Long = 0
@@ -66,11 +106,12 @@ Private Const VI_ISO As Long = 3
 
 Public Sub Main()
     Dim stepName As String
-    On Error GoTo ErrHandler
-
+    Dim usedTempView As Boolean
     Dim swApp As SldWorks.SldWorks
     Dim swModel As SldWorks.ModelDoc2
     Dim swPart As SldWorks.PartDoc
+    usedTempView = False
+    On Error GoTo ErrHandler
 
     stepName = "connecting to SolidWorks"
     Set swApp = Application.SldWorks
@@ -93,6 +134,17 @@ Public Sub Main()
     Dim pDiag As Double
     pDiag = Sqr(pW * pW + pH * pH + pD * pD)   ' conservative iso footprint
 
+    ' --- Orientation / layout footprint -----------------------------
+    stepName = "resolving view orientation"
+    Dim primaryName As String, orientLabel As String
+    Dim fW As Double, fH As Double, tW As Double, tH As Double
+    Dim rW As Double, rH As Double
+    ResolveOrientation swModel, pW, pH, pD, primaryName, orientLabel, _
+                       fW, fH, tW, tH, rW, rH, usedTempView
+
+    Dim isPlate As Boolean
+    isPlate = IsPlateLike(pW, pH, pD)
+
     ' --- Template ----------------------------------------------------
     stepName = "locating the drawing template"
     Dim tplPath As String
@@ -112,6 +164,7 @@ Public Sub Main()
     Set swDrawModel = swApp.NewDocument(tplPath, swDwgPaperBsize, _
                                         InchesToMeters(17#), InchesToMeters(11#))
     If swDrawModel Is Nothing Then
+        CleanupTempView swModel, usedTempView
         MsgBox "Failed to create a drawing from template:" & vbCrLf & tplPath, _
                vbExclamation, "AutoDrawing"
         Exit Sub
@@ -126,7 +179,9 @@ Public Sub Main()
     stepName = "setting up the sheet"
     Dim sheetW As Double, sheetH As Double
     Dim scaleNum As Double, scaleDen As Double
-    If Not SetupSheet(swDraw, pW, pH, pD, pDiag, sheetW, sheetH, scaleNum, scaleDen) Then
+    If Not SetupSheet(swDraw, fW, fH, tW, tH, rW, rH, pDiag, _
+                      sheetW, sheetH, scaleNum, scaleDen) Then
+        CleanupTempView swModel, usedTempView
         MsgBox "The part is too large for the sheet even at the smallest " & _
                "preferred scale. Adjust PREFERRED_SCALES or use a larger template.", _
                vbExclamation, "AutoDrawing"
@@ -138,27 +193,51 @@ Public Sub Main()
     ' --- Place views --------------------------------------------------
     stepName = "placing views"
     Dim pts(3, 1) As Double
-    ComputeViewCenters pW, pH, pD, pDiag, sc, sheetW, sheetH, pts
+    ComputeViewCenters fW, fH, tW, tH, rW, rH, pDiag, sc, sheetW, sheetH, pts
 
     Dim vViews(3) As SldWorks.View
     Dim failedView As String
-    If Not PlaceViews(swDraw, swDrawModel, partPath, pts, vViews, failedView) Then
+    If Not PlaceViews(swDraw, swDrawModel, partPath, primaryName, pts, _
+                      vViews, failedView) Then
+        CleanupTempView swModel, usedTempView
         MsgBox "Failed to place the " & failedView & " drawing view.", _
                vbExclamation, "AutoDrawing"
         Exit Sub
     End If
+    CleanupTempView swModel, usedTempView
     SetIsoDisplay vViews(VI_ISO), sc
 
     stepName = "centering views"
     CenterViewsPass swDrawModel, vViews, sheetW, sheetH
 
     ' --- Dimensions ---------------------------------------------------
+    stepName = "rebuilding before dimensions"
+    swDrawModel.EditRebuild3
+
     stepName = "inserting model dimensions"
     Dim dimCount As Long
-    dimCount = InsertDims(swDraw, swDrawModel, vViews)
+    Dim dimSource As String
+    dimCount = InsertDims(swDraw, swDrawModel, vViews, isPlate, dimSource)
 
-    stepName = "arranging dimensions"
-    ArrangeDims swDraw, swDrawModel, vViews
+    Dim filteredOut As Long
+    filteredOut = 0
+    If FILTER_DIMS And dimCount > 0 Then
+        stepName = "filtering dimensions"
+        filteredOut = FilterDims(swDraw, swDrawModel, vViews)
+        dimCount = CountDimsOnViews(vViews)
+    End If
+
+    If ARRANGE_DIMS And dimCount > 0 Then
+        stepName = "arranging dimensions"
+        ArrangeDims swDraw, swDrawModel, vViews
+    End If
+
+    If FIT_AFTER_DIMS Then
+        stepName = "fitting sheet after dimensions"
+        FitAfterDimensions swDraw, swDrawModel, vViews, sheetW, sheetH, _
+                           scaleNum, scaleDen
+        sc = scaleNum / scaleDen
+    End If
 
     ' --- Custom properties / title block ------------------------------
     stepName = "copying custom properties"
@@ -181,10 +260,16 @@ Public Sub Main()
     ' --- Summary ------------------------------------------------------
     Dim msg As String
     msg = "Drawing created for:" & vbCrLf & partPath & vbCrLf & vbCrLf & _
+          "Orientation: " & orientLabel & vbCrLf & _
           "Sheet scale: " & CStr(scaleNum) & ":" & CStr(scaleDen) & vbCrLf & _
-          "Dimensions inserted: " & CStr(dimCount) & _
-          IIf(dimCount = 0, "  (no dimensions marked for drawing?)", "") & vbCrLf & _
-          "Properties copied: " & CStr(propCount)
+          "Dimensions: " & CStr(dimCount) & " (" & dimSource & ")"
+    If filteredOut > 0 Then
+        msg = msg & vbCrLf & "Filtered out: " & CStr(filteredOut)
+    End If
+    If dimCount = 0 Then
+        msg = msg & vbCrLf & "(none - model empty and autodim failed)"
+    End If
+    msg = msg & vbCrLf & "Properties copied: " & CStr(propCount)
     If Len(missingProps) > 0 Then
         msg = msg & vbCrLf & "Missing part properties: " & missingProps
     End If
@@ -194,6 +279,9 @@ Public Sub Main()
     Exit Sub
 
 ErrHandler:
+    On Error Resume Next
+    CleanupTempView swModel, usedTempView
+    On Error GoTo 0
     MsgBox "AutoDrawing failed while " & stepName & "." & vbCrLf & vbCrLf & _
            "Error " & CStr(Err.Number) & ": " & Err.Description, _
            vbCritical, "AutoDrawing"
@@ -250,20 +338,143 @@ Private Function GetPartExtents(swPart As SldWorks.PartDoc, _
     Dim vBox As Variant
     vBox = swPart.GetPartBox(True)
     If IsEmpty(vBox) Then Exit Function
-    pW = vBox(3) - vBox(0)   ' X extent -> width  (Front/Top view width)
-    pH = vBox(4) - vBox(1)   ' Y extent -> height (Front/Right view height)
-    pD = vBox(5) - vBox(2)   ' Z extent -> depth  (Top height / Right width)
+    pW = vBox(3) - vBox(0)   ' X extent
+    pH = vBox(4) - vBox(1)   ' Y extent
+    pD = vBox(5) - vBox(2)   ' Z extent
     If pW < 0.000001 And pH < 0.000001 And pD < 0.000001 Then Exit Function
     GetPartExtents = True
 End Function
 
+Private Function IsPlateLike(pW As Double, pH As Double, pD As Double) As Boolean
+    Dim lo As Double, hi As Double
+    lo = pW: If pH < lo Then lo = pH
+    If pD < lo Then lo = pD
+    hi = pW: If pH > hi Then hi = pH
+    If pD > hi Then hi = pD
+    If hi < 0.000001 Then
+        IsPlateLike = False
+    Else
+        IsPlateLike = (lo / hi) <= PLATE_ASPECT_RATIO
+    End If
+End Function
+
 ' ---------------------------------------------------------------------
-' Sheet setup: read actual sheet size, compute + snap the scale, then
-' apply scale and third-angle projection via Sheet::SetProperties2.
+' Choose primary named view + layout slot sizes (model meters).
+' Slot sizes drive scale and initial view centers; projected children
+' of the primary still define true Top/Right orientations on the sheet.
+' ---------------------------------------------------------------------
+Private Sub ResolveOrientation(swModel As SldWorks.ModelDoc2, _
+                               pW As Double, pH As Double, pD As Double, _
+                               ByRef primaryName As String, _
+                               ByRef orientLabel As String, _
+                               ByRef fW As Double, ByRef fH As Double, _
+                               ByRef tW As Double, ByRef tH As Double, _
+                               ByRef rW As Double, ByRef rH As Double, _
+                               ByRef usedTempView As Boolean)
+    usedTempView = False
+
+    Dim bestName As String, bestLabel As String
+    BestFaceOrientation pW, pH, pD, bestName, bestLabel, fW, fH, tW, tH, rW, rH
+
+    Select Case ORIENT_MODE
+        Case 0
+            primaryName = "*Front"
+            orientLabel = "standard *Front"
+            fW = pW: fH = pH
+            tW = pW: tH = pD
+            rW = pD: rH = pH
+        Case 2
+            On Error Resume Next
+            swModel.DeleteNamedView ORIENT_TEMP_VIEW
+            swModel.NameView ORIENT_TEMP_VIEW
+            On Error GoTo 0
+            ' NameView fails silently if the view already exists with that
+            ' name on some versions; try using it regardless.
+            primaryName = ORIENT_TEMP_VIEW
+            usedTempView = True
+            orientLabel = "current model view (layout ~ " & bestLabel & ")"
+            ' Keep best-face footprint for scale; arbitrary 3D view size
+            ' is not knowable from the bbox alone.
+        Case Else ' 1 = best face
+            primaryName = bestName
+            orientLabel = "best face " & bestLabel
+    End Select
+End Sub
+
+Private Sub BestFaceOrientation(pW As Double, pH As Double, pD As Double, _
+                                ByRef primaryName As String, _
+                                ByRef faceLabel As String, _
+                                ByRef fW As Double, ByRef fH As Double, _
+                                ByRef tW As Double, ByRef tH As Double, _
+                                ByRef rW As Double, ByRef rH As Double)
+    ' Projected areas for looking along each model axis.
+    Dim areaXY As Double, areaXZ As Double, areaYZ As Double
+    areaXY = pW * pH   ' look along Z -> *Front
+    areaXZ = pW * pD   ' look along Y -> *Top
+    areaYZ = pH * pD   ' look along X -> *Right
+
+    If areaXY >= areaXZ And areaXY >= areaYZ Then
+        primaryName = "*Front"
+        faceLabel = "*Front (XY)"
+        fW = pW: fH = pH
+        tW = pW: tH = pD
+        rW = pD: rH = pH
+    ElseIf areaXZ >= areaYZ Then
+        primaryName = "*Top"
+        faceLabel = "*Top (XZ)"
+        fW = pW: fH = pD
+        tW = pW: tH = pH
+        rW = pD: rH = pH
+    Else
+        primaryName = "*Right"
+        faceLabel = "*Right (YZ)"
+        fW = pD: fH = pH
+        tW = pD: tH = pW
+        rW = pW: rH = pH
+    End If
+End Sub
+
+Private Sub CleanupTempView(swModel As SldWorks.ModelDoc2, usedTempView As Boolean)
+    If Not usedTempView Then Exit Sub
+    If swModel Is Nothing Then Exit Sub
+    On Error Resume Next
+    swModel.DeleteNamedView ORIENT_TEMP_VIEW
+    On Error GoTo 0
+End Sub
+
+' Named-view fallbacks if CreateUnfoldedViewAt3 fails for children.
+Private Sub ProjectionFallbacks(primaryName As String, _
+                                ByRef fbTop As String, ByRef fbRight As String)
+    Select Case primaryName
+        Case "*Front"
+            fbTop = "*Top": fbRight = "*Right"
+        Case "*Back"
+            fbTop = "*Top": fbRight = "*Left"
+        Case "*Top"
+            fbTop = "*Back": fbRight = "*Right"
+        Case "*Bottom"
+            fbTop = "*Front": fbRight = "*Right"
+        Case "*Right"
+            fbTop = "*Top": fbRight = "*Back"
+        Case "*Left"
+            fbTop = "*Top": fbRight = "*Front"
+        Case Else
+            ' Custom / temp orientation: prefer projection; named fallbacks
+            ' are last-resort and may not match the primary orientation.
+            fbTop = "*Top": fbRight = "*Right"
+    End Select
+End Sub
+
+' ---------------------------------------------------------------------
+' Sheet setup: read actual sheet size, compute + snap the scale from the
+' oriented layout footprint, apply scale + third-angle via SetProperties2.
 ' Must run BEFORE views are placed so they adopt the sheet scale.
 ' ---------------------------------------------------------------------
 Private Function SetupSheet(swDraw As SldWorks.DrawingDoc, _
-                            pW As Double, pH As Double, pD As Double, pDiag As Double, _
+                            fW As Double, fH As Double, _
+                            tW As Double, tH As Double, _
+                            rW As Double, rH As Double, _
+                            pDiag As Double, _
                             ByRef sheetW As Double, ByRef sheetH As Double, _
                             ByRef scaleNum As Double, ByRef scaleDen As Double) As Boolean
     SetupSheet = False
@@ -284,38 +495,50 @@ Private Function SetupSheet(swDraw As SldWorks.DrawingDoc, _
         sheetW = InchesToMeters(17#)
         sheetH = InchesToMeters(11#)
     ElseIf sheetW <= 0 Or sheetH <= 0 Then
-        ' Standard paper sizes report 0 x 0; map the enum to real dims.
         PaperSizeDims paperSize, sheetW, sheetH
         If sheetW <= 0 Then Exit Function
     End If
 
-    ' Usable area between margins; the fixed inter-view gap is paper
-    ' distance, so subtract it before solving for scale.
     Dim availW As Double, availH As Double
     availW = sheetW - 2# * InchesToMeters(MARGIN_IN)
     availH = sheetH - InchesToMeters(MARGIN_IN) - InchesToMeters(MARGIN_BOTTOM_IN)
     If availW - InchesToMeters(GAP_IN) <= 0 Or availH - InchesToMeters(GAP_IN) <= 0 Then Exit Function
 
-    ' Layout footprint (unscaled model meters): 2 x 2 grid.
-    ' Columns: Front/Top width = W ; Right/Iso width = max(D, diag) = diag
-    ' Rows:    Front/Right height = H ; Top/Iso height = max(D, diag) = diag
+    ' 2x2 grid footprint in unscaled model meters.
+    Dim col1m As Double, col2m As Double, row1m As Double, row2m As Double
+    LayoutFootprint fW, fH, tW, tH, rW, rH, pDiag, col1m, col2m, row1m, row2m
+
     Dim rawScale As Double, sW As Double, sH As Double
-    sW = (availW - InchesToMeters(GAP_IN)) / (pW + pDiag)
-    sH = (availH - InchesToMeters(GAP_IN)) / (pH + pDiag)
+    sW = (availW - InchesToMeters(GAP_IN)) / (col1m + col2m)
+    sH = (availH - InchesToMeters(GAP_IN)) / (row1m + row2m)
     rawScale = IIf(sW < sH, sW, sH)
     If rawScale <= 0 Then Exit Function
 
     SnapToPreferredScale rawScale, scaleNum, scaleDen
 
-    ' FirstAngle:=False -> third-angle projection. (Sub in the VBA type
-    ' library - call as a statement, no return value to check.)
     swSheet.SetProperties2 paperSize, templateIn, scaleNum, scaleDen, _
                            False, sheetW, sheetH, False
 
     SetupSheet = True
 End Function
 
-' Landscape dimensions for standard paper size enums (meters).
+Private Sub LayoutFootprint(fW As Double, fH As Double, _
+                            tW As Double, tH As Double, _
+                            rW As Double, rH As Double, _
+                            pDiag As Double, _
+                            ByRef col1m As Double, ByRef col2m As Double, _
+                            ByRef row1m As Double, ByRef row2m As Double)
+    col1m = fW: If tW > col1m Then col1m = tW
+    col2m = rW: If pDiag > col2m Then col2m = pDiag
+    row1m = fH: If rH > row1m Then row1m = rH
+    row2m = tH: If pDiag > row2m Then row2m = pDiag
+    ' Degenerate guards.
+    If col1m < 0.000001 Then col1m = 0.000001
+    If col2m < 0.000001 Then col2m = 0.000001
+    If row1m < 0.000001 Then row1m = 0.000001
+    If row2m < 0.000001 Then row2m = 0.000001
+End Sub
+
 Private Sub PaperSizeDims(paperSize As Long, ByRef w As Double, ByRef h As Double)
     Select Case paperSize
         Case swDwgPaperAsize:          w = InchesToMeters(11#):  h = InchesToMeters(8.5)
@@ -334,8 +557,6 @@ Private Sub PaperSizeDims(paperSize As Long, ByRef w As Double, ByRef h As Doubl
     End Select
 End Sub
 
-' Largest preferred scale that still fits (<= rawScale); clamped to the
-' smallest entry if nothing fits.
 Private Sub SnapToPreferredScale(rawScale As Double, _
                                  ByRef scaleNum As Double, ByRef scaleDen As Double)
     Dim entries() As String
@@ -346,26 +567,30 @@ Private Sub SnapToPreferredScale(rawScale As Double, _
         parts = Split(Trim$(entries(i)), ":")
         n = CDbl(parts(0)): d = CDbl(parts(1))
         scaleNum = n: scaleDen = d
-        If n / d <= rawScale Then Exit Sub   ' first (largest) fit wins
+        If n / d <= rawScale Then Exit Sub
     Next i
-    ' Fell through: even the smallest scale doesn't fit - use it anyway.
 End Sub
 
 ' ---------------------------------------------------------------------
-' View centers (sheet meters) for the 2 x 2 grid, group-centered in the
-' usable area. pts(i, 0/1) = x/y of view center, i per VI_* constants.
+' View centers (sheet meters) for the 2 x 2 grid, group-centered.
 ' ---------------------------------------------------------------------
-Private Sub ComputeViewCenters(pW As Double, pH As Double, pD As Double, pDiag As Double, _
+Private Sub ComputeViewCenters(fW As Double, fH As Double, _
+                               tW As Double, tH As Double, _
+                               rW As Double, rH As Double, _
+                               pDiag As Double, _
                                sc As Double, sheetW As Double, sheetH As Double, _
                                ByRef pts() As Double)
     Dim gapM As Double
     gapM = InchesToMeters(GAP_IN)
 
+    Dim col1m As Double, col2m As Double, row1m As Double, row2m As Double
+    LayoutFootprint fW, fH, tW, tH, rW, rH, pDiag, col1m, col2m, row1m, row2m
+
     Dim col1 As Double, col2 As Double, row1 As Double, row2 As Double
-    col1 = pW * sc                 ' Front / Top width
-    col2 = pDiag * sc              ' Right / Iso column (diag >= D)
-    row1 = pH * sc                 ' Front / Right height
-    row2 = pDiag * sc              ' Top / Iso row (diag >= D)
+    col1 = col1m * sc
+    col2 = col2m * sc
+    row1 = row1m * sc
+    row2 = row2m * sc
 
     Dim availW As Double, availH As Double
     availW = sheetW - 2# * InchesToMeters(MARGIN_IN)
@@ -378,37 +603,37 @@ Private Sub ComputeViewCenters(pW As Double, pH As Double, pD As Double, pDiag A
     pts(VI_FRONT, 0) = startX + col1 / 2#
     pts(VI_FRONT, 1) = startY + row1 / 2#
     pts(VI_RIGHT, 0) = startX + col1 + gapM + col2 / 2#
-    pts(VI_RIGHT, 1) = pts(VI_FRONT, 1)                    ' aligned with Front
-    pts(VI_TOP, 0) = pts(VI_FRONT, 0)                      ' aligned with Front
+    pts(VI_RIGHT, 1) = pts(VI_FRONT, 1)
+    pts(VI_TOP, 0) = pts(VI_FRONT, 0)
     pts(VI_TOP, 1) = startY + row1 + gapM + row2 / 2#
     pts(VI_ISO, 0) = pts(VI_RIGHT, 0)
     pts(VI_ISO, 1) = pts(VI_TOP, 1)
 End Sub
 
 ' ---------------------------------------------------------------------
-' Front + Iso as named model views; Top + Right preferably as projected
-' children of Front (they stay aligned with Front if moved later). If
-' projection fails - CreateUnfoldedViewAt3 is finicky about selection -
-' fall back to independent named *Top / *Right views, which have the
-' correct third-angle orientation, just no parent alignment.
+' Primary named (or temp) model view + projected Top/Right + Iso.
 ' ---------------------------------------------------------------------
 Private Function PlaceViews(swDraw As SldWorks.DrawingDoc, _
                             swDrawModel As SldWorks.ModelDoc2, _
-                            partPath As String, pts() As Double, _
+                            partPath As String, primaryName As String, _
+                            pts() As Double, _
                             ByRef vViews() As SldWorks.View, _
                             ByRef failedView As String) As Boolean
     PlaceViews = False
 
+    Dim fbTop As String, fbRight As String
+    ProjectionFallbacks primaryName, fbTop, fbRight
+
     Set vViews(VI_FRONT) = swDraw.CreateDrawViewFromModelView3( _
-        partPath, "*Front", pts(VI_FRONT, 0), pts(VI_FRONT, 1), 0#)
-    If vViews(VI_FRONT) Is Nothing Then failedView = "Front": Exit Function
+        partPath, primaryName, pts(VI_FRONT, 0), pts(VI_FRONT, 1), 0#)
+    If vViews(VI_FRONT) Is Nothing Then failedView = "primary (" & primaryName & ")": Exit Function
 
     Set vViews(VI_TOP) = ProjectOrNamed(swDraw, swDrawModel, vViews(VI_FRONT), _
-        partPath, "*Top", pts(VI_TOP, 0), pts(VI_TOP, 1))
+        partPath, fbTop, pts(VI_TOP, 0), pts(VI_TOP, 1))
     If vViews(VI_TOP) Is Nothing Then failedView = "Top": Exit Function
 
     Set vViews(VI_RIGHT) = ProjectOrNamed(swDraw, swDrawModel, vViews(VI_FRONT), _
-        partPath, "*Right", pts(VI_RIGHT, 0), pts(VI_RIGHT, 1))
+        partPath, fbRight, pts(VI_RIGHT, 0), pts(VI_RIGHT, 1))
     If vViews(VI_RIGHT) Is Nothing Then failedView = "Right": Exit Function
 
     Set vViews(VI_ISO) = swDraw.CreateDrawViewFromModelView3( _
@@ -419,8 +644,6 @@ Private Function PlaceViews(swDraw As SldWorks.DrawingDoc, _
     PlaceViews = True
 End Function
 
-' Projected child view of parentView at (x, y); falls back to an
-' independent named model view if the projection fails.
 Private Function ProjectOrNamed(swDraw As SldWorks.DrawingDoc, _
                                 swDrawModel As SldWorks.ModelDoc2, _
                                 parentView As SldWorks.View, _
@@ -438,8 +661,6 @@ Private Function ProjectOrNamed(swDraw As SldWorks.DrawingDoc, _
     Set ProjectOrNamed = v
 End Function
 
-' Select a drawing view by name at its real center coordinates -
-' selecting at (0,0,0) is unreliable for DRAWINGVIEW on some installs.
 Private Function SelectViewAt(swDrawModel As SldWorks.ModelDoc2, _
                               swView As SldWorks.View) As Boolean
     Dim vPos As Variant
@@ -450,16 +671,12 @@ Private Function SelectViewAt(swDrawModel As SldWorks.ModelDoc2, _
         False, 0, Nothing, 0)
 End Function
 
-' ---------------------------------------------------------------------
-' Iso display mode (HLR or shaded-with-edges) and optional iso scale.
-' Best-effort: display tweaks never abort the run.
-' ---------------------------------------------------------------------
 Private Sub SetIsoDisplay(swIsoView As SldWorks.View, sc As Double)
     On Error Resume Next
     If ISO_SHADED Then
         swIsoView.SetDisplayMode3 False, swSHADED_EDGES, False, True
     Else
-        swIsoView.SetDisplayMode3 False, swHIDDEN, False, True   ' hidden lines removed
+        swIsoView.SetDisplayMode3 False, swHIDDEN, False, True
     End If
     If ISO_SCALE_FACTOR <> 1# Then
         swIsoView.UseSheetScale = False
@@ -469,30 +686,16 @@ Private Sub SetIsoDisplay(swIsoView As SldWorks.View, sc As Double)
 End Sub
 
 ' ---------------------------------------------------------------------
-' Refinement pass: shift all views by one common delta so the group of
-' actual view outlines is centered in the usable area. Run BEFORE
-' dimension insertion (outlines grow once dimensions exist). Children
-' clamp off-axis movement themselves, so a uniform delta is safe.
+' Shift all views by one common delta so the group outline is centered
+' in the usable area. Safe for projected children (uniform delta).
 ' ---------------------------------------------------------------------
 Private Sub CenterViewsPass(swDrawModel As SldWorks.ModelDoc2, _
                             vViews() As SldWorks.View, _
                             sheetW As Double, sheetH As Double)
-    On Error Resume Next   ' cosmetic pass - never abort the run
+    On Error Resume Next
 
     Dim minX As Double, minY As Double, maxX As Double, maxY As Double
-    minX = 1E+30: minY = 1E+30: maxX = -1E+30: maxY = -1E+30
-
-    Dim i As Long, vOutline As Variant
-    For i = VI_FRONT To VI_ISO
-        vOutline = vViews(i).GetOutline
-        If Not IsEmpty(vOutline) Then
-            If vOutline(0) < minX Then minX = vOutline(0)
-            If vOutline(1) < minY Then minY = vOutline(1)
-            If vOutline(2) > maxX Then maxX = vOutline(2)
-            If vOutline(3) > maxY Then maxY = vOutline(3)
-        End If
-    Next i
-    If maxX < minX Then Exit Sub
+    If Not GroupOutline(vViews, minX, minY, maxX, maxY) Then Exit Sub
 
     Dim targetCx As Double, targetCy As Double
     targetCx = InchesToMeters(MARGIN_IN) + _
@@ -503,10 +706,9 @@ Private Sub CenterViewsPass(swDrawModel As SldWorks.ModelDoc2, _
     Dim dx As Double, dy As Double
     dx = targetCx - (minX + maxX) / 2#
     dy = targetCy - (minY + maxY) / 2#
-    If Abs(dx) < 0.0005 And Abs(dy) < 0.0005 Then Exit Sub   ' < 0.5 mm - skip
+    If Abs(dx) < 0.0005 And Abs(dy) < 0.0005 Then Exit Sub
 
-    ' Parent (Front) first so children follow, then the rest.
-    Dim vPos As Variant
+    Dim i As Long, vPos As Variant
     For i = VI_FRONT To VI_ISO
         vPos = vViews(i).Position
         vPos(0) = vPos(0) + dx
@@ -517,106 +719,591 @@ Private Sub CenterViewsPass(swDrawModel As SldWorks.ModelDoc2, _
     On Error GoTo 0
 End Sub
 
+Private Function GroupOutline(vViews() As SldWorks.View, _
+                              ByRef minX As Double, ByRef minY As Double, _
+                              ByRef maxX As Double, ByRef maxY As Double) As Boolean
+    GroupOutline = False
+    minX = 1E+30: minY = 1E+30: maxX = -1E+30: maxY = -1E+30
+
+    Dim i As Long, vOutline As Variant
+    For i = VI_FRONT To VI_ISO
+        vOutline = vViews(i).GetOutline
+        If Not IsEmpty(vOutline) Then
+            If vOutline(0) < minX Then minX = vOutline(0)
+            If vOutline(1) < minY Then minY = vOutline(1)
+            If vOutline(2) > maxX Then maxX = vOutline(2)
+            If vOutline(3) > maxY Then maxY = vOutline(3)
+            GroupOutline = True
+        End If
+    Next i
+End Function
+
+Private Function ViewsFitInMargins(vViews() As SldWorks.View, _
+                                   sheetW As Double, sheetH As Double) As Boolean
+    ViewsFitInMargins = False
+    Dim minX As Double, minY As Double, maxX As Double, maxY As Double
+    If Not GroupOutline(vViews, minX, minY, maxX, maxY) Then Exit Function
+
+    Dim tol As Double
+    tol = InchesToMeters(0.05)
+
+    Dim leftM As Double, rightM As Double, botM As Double, topM As Double
+    leftM = InchesToMeters(MARGIN_IN)
+    rightM = sheetW - InchesToMeters(MARGIN_IN)
+    botM = InchesToMeters(MARGIN_BOTTOM_IN)
+    topM = sheetH - InchesToMeters(MARGIN_IN)
+
+    ViewsFitInMargins = (minX >= leftM - tol) And (maxX <= rightM + tol) And _
+                        (minY >= botM - tol) And (maxY <= topM + tol)
+End Function
+
 ' ---------------------------------------------------------------------
-' Insert dimensions marked for drawing, per view, Front -> Top -> Right
-' (Front first captures the majority; DuplicateDims:=True ELIMINATES
-' duplicates, so later views skip dims already shown - this is the
-' dedup mechanism). Iso is skipped: dims on iso views are nonstandard.
-' A view must be selected, or InsertModelAnnotations3 hits every view.
+' After dimensions (which grow GetOutline), re-center and step down the
+' preferred scale until the group fits in the margins or scale is min.
+' ---------------------------------------------------------------------
+Private Sub FitAfterDimensions(swDraw As SldWorks.DrawingDoc, _
+                               swDrawModel As SldWorks.ModelDoc2, _
+                               vViews() As SldWorks.View, _
+                               sheetW As Double, sheetH As Double, _
+                               ByRef scaleNum As Double, ByRef scaleDen As Double)
+    On Error Resume Next
+
+    Dim guard As Long
+    Dim swSheet As SldWorks.Sheet
+    Set swSheet = swDraw.GetCurrentSheet
+
+    For guard = 1 To 12
+        swDrawModel.EditRebuild3
+        CenterViewsPass swDrawModel, vViews, sheetW, sheetH
+        swDrawModel.EditRebuild3
+
+        If ViewsFitInMargins(vViews, sheetW, sheetH) Then Exit For
+        If Not StepDownScale(scaleNum, scaleDen) Then Exit For
+
+        swSheet.SetScale scaleNum, scaleDen, True, True
+        SetIsoDisplay vViews(VI_ISO), scaleNum / scaleDen
+    Next guard
+
+    CenterViewsPass swDrawModel, vViews, sheetW, sheetH
+    On Error GoTo 0
+End Sub
+
+' Move one step toward the small end of PREFERRED_SCALES. False if already
+' on the smallest entry or current scale is not in the table.
+Private Function StepDownScale(ByRef scaleNum As Double, _
+                               ByRef scaleDen As Double) As Boolean
+    StepDownScale = False
+    Dim entries() As String
+    entries = Split(PREFERRED_SCALES, ",")
+
+    Dim i As Long, parts() As String
+    Dim n As Double, d As Double
+    For i = LBound(entries) To UBound(entries)
+        parts = Split(Trim$(entries(i)), ":")
+        n = CDbl(parts(0)): d = CDbl(parts(1))
+        If Abs(n - scaleNum) < 0.0000001 And Abs(d - scaleDen) < 0.0000001 Then
+            If i >= UBound(entries) Then Exit Function
+            parts = Split(Trim$(entries(i + 1)), ":")
+            scaleNum = CDbl(parts(0))
+            scaleDen = CDbl(parts(1))
+            StepDownScale = True
+            Exit Function
+        End If
+    Next i
+End Function
+
+' ---------------------------------------------------------------------
+' Dimension the orthographic views (model import, then autodim fallback).
+' dimSource describes what produced the final set (before filtering).
 ' ---------------------------------------------------------------------
 Private Function InsertDims(swDraw As SldWorks.DrawingDoc, _
                             swDrawModel As SldWorks.ModelDoc2, _
-                            vViews() As SldWorks.View) As Long
+                            vViews() As SldWorks.View, _
+                            isPlate As Boolean, _
+                            ByRef dimSource As String) As Long
+    Dim typesMarked As Long, typesAll As Long
+    typesMarked = swInsertDimensionsMarkedForDrawing Or _
+                  swInsertHoleWizardProfileDimensions Or _
+                  swInsertHoleWizardLocationDimensions
+    typesAll = typesMarked Or swInsertDimensionsNotMarkedForDrawing
+
+    Dim total As Long
+    Dim vAnns As Variant
+    dimSource = "none"
+
+    total = InsertDimsPerView(swDraw, swDrawModel, vViews, typesMarked)
+    If total > 0 Then dimSource = "model (marked)"
+
+    ActivateCurrentSheet swDraw
+    swDrawModel.ClearSelection2 True
+
+    If total = 0 Then
+        vAnns = InsertModelDims(swDraw, typesMarked, True, True)
+        total = AnnCount(vAnns)
+        If total > 0 Then dimSource = "model (marked, sheet)"
+    End If
+
+    If total = 0 Then
+        vAnns = InsertModelDims(swDraw, typesAll, True, True)
+        total = AnnCount(vAnns)
+        If total > 0 Then dimSource = "model (all)"
+    End If
+
+    If total = 0 Then
+        vAnns = InsertModelDims(swDraw, swInsertDimensions, True, True)
+        total = AnnCount(vAnns)
+        If total > 0 Then dimSource = "model (legacy)"
+    End If
+
+    ActivateCurrentSheet swDraw
+    swDrawModel.ClearSelection2 True
+    swDrawModel.EditRebuild3
+
+    If total = 0 Then total = CountDimsOnViews(vViews)
+
+    If total = 0 And AUTODIM_FALLBACK Then
+        total = AutodimOrthoViews(swDraw, swDrawModel, vViews, isPlate)
+        If total > 0 Then
+            If isPlate And AUTODIM_ORDINATE_PLATES Then
+                dimSource = "autodim ordinate"
+            Else
+                dimSource = "autodim baseline"
+            End If
+        End If
+    End If
+
+    InsertDims = total
+End Function
+
+Private Function AutodimOrthoViews(swDraw As SldWorks.DrawingDoc, _
+                                   swDrawModel As SldWorks.ModelDoc2, _
+                                   vViews() As SldWorks.View, _
+                                   isPlate As Boolean) As Long
+    Dim order As Variant
+    order = Array(VI_FRONT, VI_TOP, VI_RIGHT)
+
+    Dim hScheme As Long, vScheme As Long
+    If isPlate And AUTODIM_ORDINATE_PLATES Then
+        hScheme = swAutodimSchemeOrdinate
+        vScheme = swAutodimSchemeOrdinate
+    Else
+        hScheme = swAutodimSchemeBaseline
+        vScheme = swAutodimSchemeBaseline
+    End If
+
+    Dim before As Long, after As Long, i As Long, status As Long
+    before = CountDimsOnViews(vViews)
+
+    For i = LBound(order) To UBound(order)
+        swDrawModel.ClearSelection2 True
+        swDraw.ActivateView vViews(order(i)).Name
+        If SelectViewAt(swDrawModel, vViews(order(i))) Then
+            status = swDraw.AutoDimension( _
+                swAutodimEntitiesAll, _
+                hScheme, _
+                swAutodimHorizontalPlacementAbove, _
+                vScheme, _
+                swAutodimVerticalPlacementRight)
+        End If
+    Next i
+
+    ActivateCurrentSheet swDraw
+    swDrawModel.ClearSelection2 True
+    swDrawModel.EditRebuild3
+
+    after = CountDimsOnViews(vViews)
+    If after > before Then
+        AutodimOrthoViews = after - before
+    Else
+        AutodimOrthoViews = 0
+    End If
+End Function
+
+Private Function InsertDimsPerView(swDraw As SldWorks.DrawingDoc, _
+                                   swDrawModel As SldWorks.ModelDoc2, _
+                                   vViews() As SldWorks.View, _
+                                   types As Long) As Long
     Dim order As Variant
     order = Array(VI_FRONT, VI_TOP, VI_RIGHT)
 
     Dim total As Long, i As Long
     Dim vAnns As Variant
     For i = LBound(order) To UBound(order)
-        ' Activate FIRST, then select: activating a view clears the
-        ' selection, and with AllViews:=False an empty selection means
-        ' nothing gets inserted at all.
         swDraw.ActivateView vViews(order(i)).Name
         If SelectViewAt(swDrawModel, vViews(order(i))) Then
-            vAnns = swDraw.InsertModelAnnotations3( _
-                swImportModelItemsFromEntireModel, _
-                swInsertDimensionsMarkedForDrawing, _
-                False, True, False, False)   ' AllViews:=False, eliminate duplicate dims
+            vAnns = InsertModelDims(swDraw, types, False, True)
             total = total + AnnCount(vAnns)
         End If
     Next i
+    InsertDimsPerView = total
+End Function
 
-    ' Fallback: if the per-view passes yielded nothing, try one
-    ' whole-sheet insertion (SolidWorks picks the view per dimension).
-    If total = 0 Then
-        swDrawModel.ClearSelection2 True
-        vAnns = swDraw.InsertModelAnnotations3( _
-            swImportModelItemsFromEntireModel, _
-            swInsertDimensionsMarkedForDrawing, _
-            True, True, False, False)        ' AllViews:=True
-        total = total + AnnCount(vAnns)
-    End If
+Private Function InsertModelDims(swDraw As SldWorks.DrawingDoc, _
+                                 types As Long, _
+                                 allViews As Boolean, _
+                                 eliminateDupes As Boolean) As Variant
+    InsertModelDims = swDraw.InsertModelAnnotations3( _
+        swImportModelItemsFromEntireModel, _
+        types, _
+        allViews, _
+        eliminateDupes, _
+        False, _
+        True)
+End Function
 
-    ' Leave view-edit mode ("Editing Drawing ViewN") behind.
+Private Sub ActivateCurrentSheet(swDraw As SldWorks.DrawingDoc)
     Dim swSheet As SldWorks.Sheet
     Set swSheet = swDraw.GetCurrentSheet
     swDraw.ActivateSheet swSheet.GetName
-
-    swDrawModel.ClearSelection2 True
-    InsertDims = total
-End Function
+End Sub
 
 Private Function AnnCount(vAnns As Variant) As Long
     AnnCount = 0
-    If Not IsEmpty(vAnns) Then
-        If IsArray(vAnns) Then AnnCount = UBound(vAnns) - LBound(vAnns) + 1
+    On Error Resume Next
+    If IsEmpty(vAnns) Then Exit Function
+    If IsArray(vAnns) Then
+        AnnCount = UBound(vAnns) - LBound(vAnns) + 1
+    ElseIf IsObject(vAnns) Then
+        If Not vAnns Is Nothing Then AnnCount = 1
     End If
+    On Error GoTo 0
+End Function
+
+Private Function CountDimsOnViews(vViews() As SldWorks.View) As Long
+    Dim total As Long, i As Long, vDims As Variant
+    For i = VI_FRONT To VI_RIGHT
+        vDims = vViews(i).GetDisplayDimensions
+        total = total + AnnCount(vDims)
+    Next i
+    CountDimsOnViews = total
 End Function
 
 ' ---------------------------------------------------------------------
-' Auto-arrange inserted dimensions per view (spacing/stacking cleanup).
-' Best-effort - equivalent of Tools > Dimensions > Auto Arrange; some
-' manual tidying afterwards is expected.
+' Quality filters on inserted/autodim dimensions:
+'   1. Drop linear/radial/diameter dims below MIN_DIM_IN
+'   2. Drop same-value dims already shown on an earlier ortho view
+'   3. Cap each view at MAX_DIMS_PER_VIEW (keep largest values)
+' Returns how many display dimensions were deleted.
+' ---------------------------------------------------------------------
+Private Function FilterDims(swDraw As SldWorks.DrawingDoc, _
+                            swDrawModel As SldWorks.ModelDoc2, _
+                            vViews() As SldWorks.View) As Long
+    On Error Resume Next
+    Dim deleted As Long
+    deleted = 0
+
+    Dim minM As Double, tolM As Double
+    minM = InchesToMeters(MIN_DIM_IN)
+    tolM = InchesToMeters(DIM_VALUE_TOL_IN)
+
+    ' --- 1. Tiny dims -------------------------------------------------
+    deleted = deleted + DeleteTinyDims(swDrawModel, vViews, minM)
+
+    ' --- 2. Cross-view value duplicates (Front keeps priority) --------
+    deleted = deleted + DeleteCrossViewDupes(swDrawModel, vViews, tolM)
+
+    ' --- 3. Per-view cap ----------------------------------------------
+    If MAX_DIMS_PER_VIEW > 0 Then
+        deleted = deleted + CapDimsPerView(swDrawModel, vViews, MAX_DIMS_PER_VIEW)
+    End If
+
+    ActivateCurrentSheet swDraw
+    swDrawModel.ClearSelection2 True
+    swDrawModel.EditRebuild3
+
+    FilterDims = deleted
+    On Error GoTo 0
+End Function
+
+Private Function DeleteTinyDims(swDrawModel As SldWorks.ModelDoc2, _
+                                vViews() As SldWorks.View, _
+                                minM As Double) As Long
+    Dim deleted As Long, i As Long, j As Long
+    Dim vDims As Variant
+    Dim swDispDim As SldWorks.DisplayDimension
+    Dim dimType As Long, dimVal As Double
+
+    For i = VI_FRONT To VI_RIGHT
+        vDims = vViews(i).GetDisplayDimensions
+        If IsEmpty(vDims) Then GoTo NextTinyView
+        If Not IsArray(vDims) Then
+            Set swDispDim = vDims
+            If GetLengthDimInfo(swDispDim, dimType, dimVal) Then
+                If dimVal < minM Then
+                    If DeleteOneDim(swDrawModel, swDispDim) Then deleted = deleted + 1
+                End If
+            End If
+            GoTo NextTinyView
+        End If
+        ' Walk high->low so deletions don't scramble indices we still need.
+        For j = UBound(vDims) To LBound(vDims) Step -1
+            Set swDispDim = vDims(j)
+            If GetLengthDimInfo(swDispDim, dimType, dimVal) Then
+                If dimVal < minM Then
+                    If DeleteOneDim(swDrawModel, swDispDim) Then deleted = deleted + 1
+                End If
+            End If
+        Next j
+NextTinyView:
+    Next i
+    DeleteTinyDims = deleted
+End Function
+
+Private Function DeleteCrossViewDupes(swDrawModel As SldWorks.ModelDoc2, _
+                                      vViews() As SldWorks.View, _
+                                      tolM As Double) As Long
+    Dim deleted As Long
+    Dim vi As Long, vj As Long, i As Long, j As Long
+    Dim dimsA As Variant, dimsB As Variant
+    Dim dA As SldWorks.DisplayDimension, dB As SldWorks.DisplayDimension
+    Dim tA As Long, tB As Long, valA As Double, valB As Double
+    Dim killB As Boolean
+
+    ' For each later view, drop dims whose value already exists earlier.
+    For vj = VI_TOP To VI_RIGHT
+        dimsB = vViews(vj).GetDisplayDimensions
+        If IsEmpty(dimsB) Then GoTo NextLaterView
+        If Not IsArray(dimsB) Then
+            ' Single dim on later view.
+            Set dB = dimsB
+            If GetLengthDimInfo(dB, tB, valB) Then
+                If ValueExistsOnEarlierView(vViews, vj, valB, tolM) Then
+                    If DeleteOneDim(swDrawModel, dB) Then deleted = deleted + 1
+                End If
+            End If
+            GoTo NextLaterView
+        End If
+
+        For j = UBound(dimsB) To LBound(dimsB) Step -1
+            Set dB = dimsB(j)
+            If GetLengthDimInfo(dB, tB, valB) Then
+                If ValueExistsOnEarlierView(vViews, vj, valB, tolM) Then
+                    If DeleteOneDim(swDrawModel, dB) Then deleted = deleted + 1
+                End If
+            End If
+        Next j
+NextLaterView:
+    Next vj
+
+    DeleteCrossViewDupes = deleted
+End Function
+
+Private Function ValueExistsOnEarlierView(vViews() As SldWorks.View, _
+                                          laterIdx As Long, _
+                                          valM As Double, _
+                                          tolM As Double) As Boolean
+    ValueExistsOnEarlierView = False
+    Dim vi As Long, i As Long
+    Dim dimsA As Variant
+    Dim dA As SldWorks.DisplayDimension
+    Dim tA As Long, valA As Double
+
+    For vi = VI_FRONT To laterIdx - 1
+        dimsA = vViews(vi).GetDisplayDimensions
+        If IsEmpty(dimsA) Then GoTo NextEarlier
+        If Not IsArray(dimsA) Then
+            Set dA = dimsA
+            If GetLengthDimInfo(dA, tA, valA) Then
+                If Abs(valA - valM) <= tolM Then
+                    ValueExistsOnEarlierView = True
+                    Exit Function
+                End If
+            End If
+            GoTo NextEarlier
+        End If
+        For i = LBound(dimsA) To UBound(dimsA)
+            Set dA = dimsA(i)
+            If GetLengthDimInfo(dA, tA, valA) Then
+                If Abs(valA - valM) <= tolM Then
+                    ValueExistsOnEarlierView = True
+                    Exit Function
+                End If
+            End If
+        Next i
+NextEarlier:
+    Next vi
+End Function
+
+Private Function CapDimsPerView(swDrawModel As SldWorks.ModelDoc2, _
+                                vViews() As SldWorks.View, _
+                                maxPerView As Long) As Long
+    Dim deleted As Long, i As Long, j As Long, k As Long
+    Dim vDims As Variant
+    Dim swDispDim As SldWorks.DisplayDimension
+    Dim dimType As Long, dimVal As Double
+    Dim n As Long
+    Dim vals() As Double
+    Dim idxs() As Long
+    Dim tmpV As Double, tmpI As Long
+
+    For i = VI_FRONT To VI_RIGHT
+        vDims = vViews(i).GetDisplayDimensions
+        If IsEmpty(vDims) Then GoTo NextCapView
+        If Not IsArray(vDims) Then GoTo NextCapView
+
+        n = 0
+        For j = LBound(vDims) To UBound(vDims)
+            Set swDispDim = vDims(j)
+            If GetLengthDimInfo(swDispDim, dimType, dimVal) Then
+                n = n + 1
+                ReDim Preserve vals(1 To n)
+                ReDim Preserve idxs(1 To n)
+                vals(n) = dimVal
+                idxs(n) = j
+            End If
+        Next j
+
+        If n <= maxPerView Then GoTo NextCapView
+
+        ' Sort ascending by value (bubble - n is small).
+        For j = 1 To n - 1
+            For k = j + 1 To n
+                If vals(k) < vals(j) Then
+                    tmpV = vals(j): vals(j) = vals(k): vals(k) = tmpV
+                    tmpI = idxs(j): idxs(j) = idxs(k): idxs(k) = tmpI
+                End If
+            Next k
+        Next j
+
+        ' Delete the smallest extras (first n - maxPerView after sort).
+        For j = 1 To (n - maxPerView)
+            Set swDispDim = vDims(idxs(j))
+            If DeleteOneDim(swDrawModel, swDispDim) Then deleted = deleted + 1
+        Next j
+NextCapView:
+    Next i
+    CapDimsPerView = deleted
+End Function
+
+' True if dim is a length-like type; valM = absolute system value (meters).
+Private Function GetLengthDimInfo(swDispDim As SldWorks.DisplayDimension, _
+                                  ByRef dimType As Long, _
+                                  ByRef valM As Double) As Boolean
+    GetLengthDimInfo = False
+    On Error Resume Next
+    If swDispDim Is Nothing Then Exit Function
+
+    dimType = swDispDim.Type2
+    Select Case dimType
+        Case swLinearDimension, swHorLinearDimension, swVertLinearDimension, _
+             swRadialDimension, swDiameterDimension, _
+             swRadialLinearDimension, swDiametricLinearDimension, _
+             swOrdinateDimension, swHorOrdinateDimension, swVertOrdinateDimension, _
+             swArcLengthDimension, swChamferDimension, swZAxisDimension
+            ' ok
+        Case Else
+            Exit Function   ' angular / unknown - leave alone
+    End Select
+
+    Dim swDim As SldWorks.Dimension
+    Set swDim = swDispDim.GetDimension2(0)
+    If swDim Is Nothing Then Set swDim = swDispDim.GetDimension
+    If swDim Is Nothing Then Exit Function
+
+    valM = Abs(swDim.SystemValue)
+    GetLengthDimInfo = True
+    On Error GoTo 0
+End Function
+
+Private Function DeleteOneDim(swDrawModel As SldWorks.ModelDoc2, _
+                              swDispDim As SldWorks.DisplayDimension) As Boolean
+    DeleteOneDim = False
+    On Error Resume Next
+    If swDispDim Is Nothing Then Exit Function
+
+    Dim swSelMgr As SldWorks.SelectionMgr
+    Dim swSelData As SldWorks.SelectData
+    Set swSelMgr = swDrawModel.SelectionManager
+    Set swSelData = swSelMgr.CreateSelectData
+
+    swDrawModel.ClearSelection2 True
+    If SelectDispDim(swDrawModel, swDispDim, swSelData) > 0 Then
+        swDrawModel.EditDelete
+        DeleteOneDim = True
+    End If
+    On Error GoTo 0
+End Function
+
+' ---------------------------------------------------------------------
+' Tools > Align > Auto Arrange Dimensions, per orthographic view.
 ' ---------------------------------------------------------------------
 Private Sub ArrangeDims(swDraw As SldWorks.DrawingDoc, _
                         swDrawModel As SldWorks.ModelDoc2, _
                         vViews() As SldWorks.View)
-    On Error Resume Next   ' cosmetic pass - never abort the run
+    On Error Resume Next
+
+    Dim swSelMgr As SldWorks.SelectionMgr
+    Dim swSelData As SldWorks.SelectData
+    Set swSelMgr = swDrawModel.SelectionManager
 
     Dim i As Long, j As Long
     Dim vDims As Variant
     Dim swDispDim As SldWorks.DisplayDimension
-    Dim swAnn As SldWorks.Annotation
     Dim selected As Long
+    Dim spacingM As Double
+    spacingM = InchesToMeters(ARRANGE_SPACING_IN)
 
-    For i = VI_FRONT To VI_RIGHT   ' Front, Top, Right (no dims on Iso)
+    For i = VI_FRONT To VI_RIGHT
         swDrawModel.ClearSelection2 True
         selected = 0
         vDims = vViews(i).GetDisplayDimensions
-        If Not IsEmpty(vDims) Then
+        If IsEmpty(vDims) Then GoTo NextView
+
+        swDraw.ActivateView vViews(i).Name
+        Set swSelData = swSelMgr.CreateSelectData
+
+        If IsArray(vDims) Then
             For j = LBound(vDims) To UBound(vDims)
                 Set swDispDim = vDims(j)
-                Set swAnn = swDispDim.GetAnnotation
-                If Not swAnn Is Nothing Then
-                    If swAnn.Select3(True, Nothing) Then selected = selected + 1
-                End If
+                selected = selected + SelectDispDim(swDrawModel, swDispDim, swSelData)
             Next j
-            If selected > 0 Then
-                swDrawModel.Extension.AlignDimensions swAlignDimensionType_AutoArrange, _
-                                                     InchesToMeters(0.375)
-            End If
+        ElseIf IsObject(vDims) Then
+            Set swDispDim = vDims
+            selected = selected + SelectDispDim(swDrawModel, swDispDim, swSelData)
         End If
-    Next i
-    swDrawModel.ClearSelection2 True
 
+        If selected > 0 Then
+            swDrawModel.Extension.AlignDimensions _
+                swAlignDimensionType_AutoArrange, spacingM
+        End If
+NextView:
+    Next i
+
+    ActivateCurrentSheet swDraw
+    swDrawModel.ClearSelection2 True
     On Error GoTo 0
 End Sub
 
+Private Function SelectDispDim(swDrawModel As SldWorks.ModelDoc2, _
+                               swDispDim As SldWorks.DisplayDimension, _
+                               swSelData As SldWorks.SelectData) As Long
+    SelectDispDim = 0
+    On Error Resume Next
+    If swDispDim Is Nothing Then Exit Function
+
+    Dim swAnn As SldWorks.Annotation
+    Set swAnn = swDispDim.GetAnnotation
+    If Not swAnn Is Nothing Then
+        If swAnn.Select3(True, swSelData) Then
+            SelectDispDim = 1
+            On Error GoTo 0
+            Exit Function
+        End If
+    End If
+
+    Dim selName As String
+    selName = swDispDim.GetNameForSelection
+    If Len(selName) > 0 Then
+        If swDrawModel.Extension.SelectByID2(selName, "DIMENSION", _
+                0#, 0#, 0#, True, 0, Nothing, 0) Then
+            SelectDispDim = 1
+        End If
+    End If
+    On Error GoTo 0
+End Function
+
 ' ---------------------------------------------------------------------
 ' Copy mapped part properties to drawing-level custom properties.
-' ($PRPSHEET: title-block notes already resolve from the model in the
-' first placed view; the copy also makes $PRP: links and PDM work.)
-' Returns the number copied; missing source props are listed, not fatal.
 ' ---------------------------------------------------------------------
 Private Function CopyCustomProps(swPartModel As SldWorks.ModelDoc2, _
                                  swDrawModel As SldWorks.ModelDoc2, _
@@ -643,8 +1330,6 @@ Private Function CopyCustomProps(swPartModel As SldWorks.ModelDoc2, _
     CopyCustomProps = copied
 End Function
 
-' Resolved property value: custom tab first, then the active
-' configuration. Resolved (not raw) so "SW-Mass@..." etc. evaluate.
 Private Function GetResolvedProp(swModel As SldWorks.ModelDoc2, propName As String) As String
     Dim cpm As SldWorks.CustomPropertyManager
     Dim valOut As String, resVal As String
@@ -661,8 +1346,7 @@ Private Function GetResolvedProp(swModel As SldWorks.ModelDoc2, propName As Stri
 End Function
 
 ' ---------------------------------------------------------------------
-' Save beside the part, honoring OVERWRITE_MODE. Returns True if saved;
-' statusMsg always describes the outcome for the summary dialog.
+' Save beside the part, honoring OVERWRITE_MODE.
 ' ---------------------------------------------------------------------
 Private Function SaveDrawing(swDrawModel As SldWorks.ModelDoc2, _
                              targetPath As String, _
@@ -671,18 +1355,18 @@ Private Function SaveDrawing(swDrawModel As SldWorks.ModelDoc2, _
 
     If Len(Dir$(targetPath)) > 0 Then
         Select Case OVERWRITE_MODE
-            Case 2   ' skip
+            Case 2
                 statusMsg = "NOT saved - a drawing already exists (OVERWRITE_MODE = skip):" & _
                             vbCrLf & targetPath & vbCrLf & "The new drawing is left open unsaved."
                 Exit Function
-            Case 0   ' prompt
+            Case 0
                 If MsgBox("A drawing already exists:" & vbCrLf & targetPath & vbCrLf & vbCrLf & _
                           "Overwrite it?", vbYesNo + vbQuestion, "AutoDrawing") = vbNo Then
                     statusMsg = "NOT saved - existing drawing kept. The new drawing is left " & _
                                 "open unsaved (use Save As to keep it elsewhere)."
                     Exit Function
                 End If
-            Case Else ' 1 = overwrite silently
+            Case Else
         End Select
     End If
 
@@ -708,7 +1392,6 @@ Private Function DescribeSaveError(errs As Long) As String
     End Select
 End Function
 
-' ------------------------------ helpers ------------------------------
 Private Function InchesToMeters(v As Double) As Double
     InchesToMeters = v * IN_TO_M
 End Function
