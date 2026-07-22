@@ -1,60 +1,124 @@
-# AutoDrawing — SolidWorks 2025 Drawing Automation Macro
+# AutoDrawing
 
-Creates a drawing for the **active part document** with one click:
+**One-click SolidWorks drawings for parts.**
 
-- New drawing from your default drawing template (keeps its sheet size; forces third-angle projection)
-- **Smart primary view** (largest bbox face by default) + projected Top/Right + Isometric (HLR), auto-scaled and centered
-- Dimensions on orthographic views: import model dims when present (marked-for-drawing + hole-wizard first, then unmarked/all); if none, **Autodimension** (ordinate on plate-like parts, else baseline)
-- **Dimension filters**: drop tiny sizes, cross-view value duplicates, optional per-view cap; then **Auto Arrange**
-- **Post-dim fit**: if view+dim outlines spill past margins, step down the preferred scale and re-center
-- Part custom properties copied to the drawing so title-block `$PRPSHEET:` / `$PRP:` notes populate
-- Saves `<PartName>.SLDDRW` next to the part (prompts before overwriting)
+Open a part, run the macro, and get a drawing with standard views, a sensible scale, dimensions, and title-block properties filled in — saved next to the part.
 
-Expect ~90% automation: dimension placement is auto-arranged but usually needs a quick manual tidy.
+Built for **SolidWorks 2025**. Parts only (`.SLDPRT`), not assemblies.
 
-## Usage
+---
 
-1. Open a **part** (`.SLDPRT`) that has been saved to disk.
-2. Tools > Macro > Run… > select `AutoDrawing.swp` > runs `Main`.
-3. Review the summary dialog (orientation, scale, dimension source/count, filtered count, missing properties).
+## What you get
 
-Requirements: SolidWorks 2025, a default drawing template configured under
-System Options > File Locations / Default Templates (or set `TEMPLATE_OVERRIDE` in the config section).
-
-## Configuration
-
-All knobs are constants at the top of `src/AutoDrawing.bas`:
-
-| Constant | Role |
+| Step | Result |
 | --- | --- |
-| `ORIENT_MODE` | `0` fixed `*Front`; `1` best-face primary (default); `2` current model view as primary |
-| `AUTODIM_FALLBACK` | Reference dims when the part has no model dimensions |
-| `PLATE_ASPECT_RATIO` / `AUTODIM_ORDINATE_PLATES` | Ordinate autodim for thin parts |
-| `FILTER_DIMS` / `MIN_DIM_IN` / `DIM_VALUE_TOL_IN` / `MAX_DIMS_PER_VIEW` | Dimension cleanup |
-| `ARRANGE_DIMS` / `ARRANGE_SPACING_IN` | Auto Arrange |
-| `FIT_AFTER_DIMS` | Scale-down + re-center after dimensions |
-| plus | margins, gap, iso display, overwrite mode, scale table, property map, template |
+| **Views** | Front, Top, Right, and Isometric on your drawing template (third-angle) |
+| **Orientation** | Picks the largest face of the part as the main view (so plates and blocks look right) |
+| **Scale** | Chooses a standard scale that fits the sheet, then tightens it if dimensions overflow |
+| **Dimensions** | Pulls model dimensions when they exist; otherwise creates drawing dimensions automatically |
+| **Cleanup** | Removes tiny/duplicate dims, caps clutter, and auto-arranges what’s left |
+| **Title block** | Copies common part properties (part number, description, material, etc.) onto the drawing |
+| **Save** | Writes `YourPart.SLDDRW` beside the part (asks before overwriting) |
 
-## Building the `.swp` from source
+This is meant to get you to **~90% done**. Expect a quick pass to tidy dimensions and check the title block — not a fully hands-off release drawing every time.
 
-Git tracks only the text source (`src/AutoDrawing.bas`); the binary `.swp` is gitignored and built locally:
+---
 
-1. In SolidWorks: Tools > Macro > New… > save as `AutoDrawing.swp` in the repo root.
-2. In the VBA IDE that opens: delete the default module, then File > Import File… > `src\AutoDrawing.bas`.
-3. Save (Ctrl+S) and close the IDE.
+## Quick start
 
-## Exporting changes back to git
+### Requirements
 
-If you edit the macro inside the VBA IDE, export before committing:
+- SolidWorks 2025  
+- A **saved** part open (the drawing is stored next to the part file)  
+- A default drawing template set in  
+  **Tools → Options → System Options → Default Templates**  
+  (or point the macro at a specific `.drwdot` — see [Customize](#customize))
 
-1. In the VBA IDE: right-click the `AutoDrawing` module > Export File… > overwrite `src\AutoDrawing.bas`.
-2. Commit the `.bas` diff.
+### Run it
+
+1. Open and save your part.
+2. **Tools → Macro → Run…**
+3. Select `AutoDrawing.swp` in this folder.
+4. Read the summary popup (scale, how many dimensions, missing properties).
+5. Tidy the drawing if needed, then use it as usual.
+
+If you only have the source (no `.swp` yet), build it once — see [Build the macro file](#build-the-macro-file).
+
+---
+
+## What the summary means
+
+After a run you’ll see something like:
+
+- **Orientation** — which face was used as the main view  
+- **Sheet scale** — final scale after fitting  
+- **Dimensions** — count and source (`model…` vs `autodim…`)  
+- **Filtered out** — dims removed as too small, duplicate, or over the per-view limit  
+- **Missing part properties** — title-block fields the part didn’t have  
+- **Saved** — path of the new drawing (or why it wasn’t saved)
+
+---
+
+## Customize
+
+Options live as constants at the top of `src/AutoDrawing.bas`. Edit that file, rebuild the `.swp`, and re-run.
+
+**Common ones:**
+
+| Setting | What it does | Default |
+| --- | --- | --- |
+| `ORIENT_MODE` | `0` = always model Front · `1` = largest face · `2` = whatever view you’re looking at on the part | `1` |
+| `AUTODIM_FALLBACK` | Create drawing dims if the part has no model dims | On |
+| `FILTER_DIMS` | Drop tiny/duplicate dims and cap how many per view | On |
+| `MIN_DIM_IN` | Ignore dims smaller than this (inches) | `0.05` |
+| `MAX_DIMS_PER_VIEW` | Max dims kept on each view (`0` = no limit) | `12` |
+| `ARRANGE_DIMS` | Auto-arrange dimension layout | On |
+| `FIT_AFTER_DIMS` | Shrink scale if dims run off the sheet | On |
+| `TEMPLATE_OVERRIDE` | Full path to a `.drwdot` (blank = system default) | blank |
+| `OVERWRITE_MODE` | `0` ask · `1` overwrite · `2` don’t save if file exists | `0` |
+| `PROP_MAP` | Which part custom properties to copy | Part number, description, rev, material, … |
+| `MARGIN_*` / `GAP_IN` | Sheet margins and space between views (inches) | `0.5` / `2.0` bottom / `1.0` gap |
+
+Thinner “plate-like” parts can use ordinate-style autodim (`PLATE_ASPECT_RATIO`, `AUTODIM_ORDINATE_PLATES`).
+
+---
+
+## Build the macro file
+
+Git stores the readable source (`src/AutoDrawing.bas`). SolidWorks runs a binary macro (`.swp`), which you build locally:
+
+1. In SolidWorks: **Tools → Macro → New…**  
+2. Save as `AutoDrawing.swp` in this repo folder.  
+3. In the VBA editor: delete the empty default module.  
+4. **File → Import File…** → choose `src\AutoDrawing.bas`.  
+5. Save (Ctrl+S) and close.
+
+### If you edit inside SolidWorks
+
+Export before committing so Git stays in sync:
+
+1. VBA editor → right-click the `AutoDrawing` module → **Export File…**  
+2. Overwrite `src\AutoDrawing.bas`.  
+3. Commit that file.
+
+---
 
 ## Repo layout
 
 ```
 ├── README.md
 ├── src/
-│   └── AutoDrawing.bas   # single-module source of truth
-└── AutoDrawing.swp       # local build artifact (gitignored)
+│   └── AutoDrawing.bas   ← source of truth (edit / commit this)
+└── AutoDrawing.swp       ← run this in SolidWorks (not in Git)
 ```
+
+---
+
+## Limits (on purpose)
+
+- **Parts only** — not assemblies, weldments BOMs, or ballooned drawings  
+- **No center marks / centerlines** yet  
+- **No PDF/DXF export** yet  
+- Dimension placement is improved automatically but still often needs a human eye  
+
+Contributions and issue reports welcome.
